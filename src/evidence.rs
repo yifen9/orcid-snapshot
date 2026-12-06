@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const ALIGNED: [&str; 5] = ["index", "authorships", "works", "references", "topics"];
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 const SHIFT: u32 = 8;
 const SPILL: &str = ".spill";
 const WORK_BYTES: usize = 24;
@@ -71,15 +71,15 @@ pub fn decode(code: u64) -> String {
     )
 }
 
-struct People {
-    codes: Vec<u64>,
+pub(crate) struct People {
+    pub(crate) codes: Vec<u64>,
     authors: Vec<(u64, u32)>,
     rows: u64,
     malformed: u64,
 }
 
 impl People {
-    fn load(parts: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn load(parts: &[PathBuf]) -> Result<Self> {
         let pieces: Vec<(Vec<(u64, u64)>, u64)> = parts
             .par_iter()
             .map(|path| {
@@ -128,7 +128,7 @@ impl People {
         })
     }
 
-    fn get(&self, author: u64) -> Option<u32> {
+    pub(crate) fn get(&self, author: u64) -> Option<u32> {
         self.authors
             .binary_search_by_key(&author, |a| a.0)
             .ok()
@@ -142,7 +142,7 @@ pub struct Primary {
 }
 
 impl Primary {
-    fn load(parts: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn load(parts: &[PathBuf]) -> Result<Self> {
         let pieces: Vec<Vec<u64>> = parts
             .par_iter()
             .map(|path| {
@@ -196,7 +196,7 @@ impl Primary {
         Ok(Self { buckets, entries })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -289,16 +289,16 @@ fn slot_from(b: &[u8; SLOT_BYTES]) -> Slot {
 }
 
 #[derive(Default)]
-struct Topics {
-    works: Vec<u64>,
-    totals: Vec<u32>,
-    starts: Vec<u32>,
-    topics: Vec<u16>,
-    counts: Vec<u32>,
+pub(crate) struct Topics {
+    pub(crate) works: Vec<u64>,
+    pub(crate) totals: Vec<u32>,
+    pub(crate) starts: Vec<u32>,
+    pub(crate) topics: Vec<u16>,
+    pub(crate) counts: Vec<u32>,
 }
 
 impl Topics {
-    fn get(&self, slot: u32) -> (u32, &[u16], &[u32]) {
+    pub(crate) fn get(&self, slot: u32) -> (u32, &[u16], &[u32]) {
         let k = slot as usize;
         let lo = self.starts[k] as usize;
         let hi = self
@@ -308,7 +308,37 @@ impl Topics {
         (self.totals[k], &self.topics[lo..hi], &self.counts[lo..hi])
     }
 
-    fn append(&mut self, other: Topics) -> Result<u32> {
+    pub(crate) fn spread(&self, slot: u32, share: f64, mass: &mut BTreeMap<u16, f64>) {
+        let (total, list, counts) = self.get(slot);
+        for (t, c) in list.iter().zip(counts) {
+            *mass.entry(*t).or_default() += share * f64::from(*c) / f64::from(total);
+        }
+    }
+
+    pub(crate) fn subset(&self, keep: impl Fn(u64) -> bool) -> Topics {
+        let mut out = Topics::default();
+        for (k, &work) in self.works.iter().enumerate() {
+            if !keep(work) {
+                continue;
+            }
+            let (total, list, counts) = self.get(k as u32);
+            out.works.push(work);
+            out.totals.push(total);
+            out.starts.push(out.topics.len() as u32);
+            out.topics.extend_from_slice(list);
+            out.counts.extend_from_slice(counts);
+        }
+        out
+    }
+
+    pub(crate) fn shrink(&mut self) {
+        self.totals.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.topics.shrink_to_fit();
+        self.counts.shrink_to_fit();
+    }
+
+    pub(crate) fn append(&mut self, other: Topics) -> Result<u32> {
         let base = u32::try_from(self.totals.len())?;
         let offset = u32::try_from(self.topics.len())?;
         if self.topics.len() + other.topics.len() > NONE as usize {
@@ -341,6 +371,60 @@ struct PartOut {
     slots: Vec<Slot>,
     topics: Topics,
     stats: PartStats,
+}
+
+pub(crate) struct Found {
+    pub(crate) topics: Topics,
+    pub(crate) slots: Vec<u32>,
+    pub(crate) references: u64,
+    pub(crate) with_primary: u64,
+}
+
+pub(crate) fn work_topics(path: &Path, distinct: &[u64], primary: &Primary) -> Result<Found> {
+    let local: HashMap<u64, u32> = distinct
+        .iter()
+        .enumerate()
+        .map(|(k, &w)| (w, k as u32))
+        .collect();
+    let mut references = 0u64;
+    let mut packed: Vec<u64> = Vec::new();
+    let mut last = (u64::MAX, None);
+    scan(path, &["work_id", "referenced_work_id"], |b| {
+        let citing = values::<UInt64Type>(b, "work_id")?;
+        let cited = values::<UInt64Type>(b, "referenced_work_id")?;
+        for r in 0..b.num_rows() {
+            let id = citing.value(r);
+            if id != last.0 {
+                last = (id, local.get(&id).copied());
+            }
+            let Some(k) = last.1 else { continue };
+            references += 1;
+            if let Some(topic) = primary.get(cited.value(r)) {
+                packed.push((u64::from(k) << 16) | u64::from(topic));
+            }
+        }
+        Ok(())
+    })?;
+    packed.sort_unstable();
+    let mut topics = Topics::default();
+    let mut slots = vec![NONE; distinct.len()];
+    for run in packed.chunk_by(|a, b| a >> 16 == b >> 16) {
+        let k = (run[0] >> 16) as usize;
+        slots[k] = topics.works.len() as u32;
+        topics.works.push(distinct[k]);
+        topics.starts.push(topics.topics.len() as u32);
+        topics.totals.push(run.len() as u32);
+        for same in run.chunk_by(|a, b| a == b) {
+            topics.topics.push(same[0] as u16);
+            topics.counts.push(same.len() as u32);
+        }
+    }
+    Ok(Found {
+        topics,
+        slots,
+        references,
+        with_primary: packed.len() as u64,
+    })
 }
 
 fn part(
@@ -437,48 +521,15 @@ fn part(
     distinct.sort_unstable();
     distinct.dedup();
     stats.works = distinct.len() as u64;
+    let found = work_topics(&path("references"), &distinct, primary)?;
+    stats.references = found.references;
+    stats.references_with_primary = found.with_primary;
+    let (topics, topic_slot) = (found.topics, found.slots);
     let local: HashMap<u64, u32> = distinct
         .iter()
         .enumerate()
         .map(|(k, &w)| (w, k as u32))
         .collect();
-    let mut packed: Vec<u64> = Vec::new();
-    let mut last = (u64::MAX, None);
-    scan(
-        &path("references"),
-        &["work_id", "referenced_work_id"],
-        |b| {
-            let citing = values::<UInt64Type>(b, "work_id")?;
-            let cited = values::<UInt64Type>(b, "referenced_work_id")?;
-            for r in 0..b.num_rows() {
-                let id = citing.value(r);
-                if id != last.0 {
-                    last = (id, local.get(&id).copied());
-                }
-                let Some(k) = last.1 else { continue };
-                stats.references += 1;
-                if let Some(topic) = primary.get(cited.value(r)) {
-                    packed.push((u64::from(k) << 16) | u64::from(topic));
-                }
-            }
-            Ok(())
-        },
-    )?;
-    packed.sort_unstable();
-    stats.references_with_primary = packed.len() as u64;
-    let mut topics = Topics::default();
-    let mut topic_slot = vec![NONE; distinct.len()];
-    for run in packed.chunk_by(|a, b| a >> 16 == b >> 16) {
-        let k = (run[0] >> 16) as usize;
-        topic_slot[k] = topics.works.len() as u32;
-        topics.works.push(distinct[k]);
-        topics.starts.push(topics.topics.len() as u32);
-        topics.totals.push(run.len() as u32);
-        for same in run.chunk_by(|a, b| a == b) {
-            topics.topics.push(same[0] as u16);
-            topics.counts.push(same.len() as u32);
-        }
-    }
     write_topics(&out.join("work_topics").join(name), &topics)?;
 
     let mut works = Vec::with_capacity(hits.len());
@@ -509,7 +560,7 @@ fn part(
     })
 }
 
-fn write_topics(path: &Path, topics: &Topics) -> Result<u64> {
+pub(crate) fn write_topics(path: &Path, topics: &Topics) -> Result<u64> {
     let mut work = Vec::with_capacity(topics.topics.len());
     let mut total = Vec::with_capacity(topics.topics.len());
     for k in 0..topics.works.len() {
@@ -574,7 +625,7 @@ impl Spill {
     }
 }
 
-fn read_all(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_all(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .with_context(|| format!("opening {}", path.display()))?
@@ -671,13 +722,9 @@ fn bucket(b: u32, s: &Shared) -> Result<BucketStats> {
                     row.last += 1;
                 }
                 if w.slot != NONE {
-                    let (total, list, counts) = s.topics.get(w.slot);
                     row.topic_works += 1;
                     row.topic_share += share;
-                    for (t, c) in list.iter().zip(counts) {
-                        *topic_mass.entry(*t).or_default() +=
-                            share * f64::from(*c) / f64::from(total);
-                    }
+                    s.topics.spread(w.slot, share, &mut topic_mass);
                 }
                 let lo = own.partition_point(|x| x.1 < w.work);
                 let hi = own.partition_point(|x| x.1 <= w.work);
@@ -1018,10 +1065,7 @@ pub fn run(options: &Options) -> Result<()> {
     }
     let primary_count = primary.len() as u64;
     drop(primary);
-    store.totals.shrink_to_fit();
-    store.starts.shrink_to_fit();
-    store.topics.shrink_to_fit();
-    store.counts.shrink_to_fit();
+    store.shrink();
     let (spill_dir, per) = spill.finish()?;
     let shared = Shared {
         spill: &spill_dir,
@@ -1087,7 +1131,7 @@ pub fn run(options: &Options) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::table::Column;
     use arrow_array::types::{Float64Type, UInt32Type};
@@ -1138,7 +1182,7 @@ mod tests {
         Ok(())
     }
 
-    fn snapshot(root: &Path) -> Result<()> {
+    pub(crate) fn snapshot(root: &Path) -> Result<()> {
         let name = "2020-01-01-part_0000.parquet";
         let w = |t: &str| root.join(t).join(name);
         table::write(
@@ -1168,7 +1212,18 @@ mod tests {
                         "article", "article", "book", "article", "article", "article", "article",
                     ],
                 ),
-                opt_strs("doi", vec![None::<&str>; 7]),
+                opt_strs(
+                    "doi",
+                    vec![
+                        Some("10.1/a"),
+                        None,
+                        Some("10.1/c"),
+                        None,
+                        Some("10.1/e"),
+                        Some("10.1/f"),
+                        Some(""),
+                    ],
+                ),
             ],
         )?;
         let mut work = vec![100, 100, 101];
@@ -1205,8 +1260,11 @@ mod tests {
         table::write(
             &w("references"),
             vec![
-                u64s("work_id", vec![100, 100, 100, 100, 101, 102]),
-                u64s("referenced_work_id", vec![200, 201, 202, 999, 200, 999]),
+                u64s("work_id", vec![100, 100, 100, 100, 101, 102, 201]),
+                u64s(
+                    "referenced_work_id",
+                    vec![200, 201, 202, 999, 200, 999, 200],
+                ),
             ],
         )?;
         table::write(
@@ -1235,7 +1293,7 @@ mod tests {
         Ok(())
     }
 
-    fn read(path: &Path, cols: &[&str]) -> Result<Vec<String>> {
+    pub(crate) fn read(path: &Path, cols: &[&str]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for file in parts(path)? {
             scan(&file, cols, |b| {
@@ -1244,7 +1302,8 @@ mod tests {
                     for c in cols {
                         let col = b.column_by_name(c).with_context(|| c.to_string())?;
                         let cell = match col.data_type() {
-                            DataType::Utf8 => text_at(texts(b, c)?, r).unwrap_or("-").to_owned(),
+                            _ if col.is_null(r) => "-".to_owned(),
+                            DataType::Utf8 => texts(b, c)?.value(r).to_owned(),
                             DataType::UInt8 => values::<UInt8Type>(b, c)?.value(r).to_string(),
                             DataType::UInt16 => values::<UInt16Type>(b, c)?.value(r).to_string(),
                             DataType::UInt32 => values::<UInt32Type>(b, c)?.value(r).to_string(),

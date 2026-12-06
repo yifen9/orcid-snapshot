@@ -15,6 +15,7 @@ mod refdata;
 mod ror;
 mod table;
 mod tables;
+mod union;
 
 #[cfg(test)]
 mod tests;
@@ -74,6 +75,10 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 256)]
         buckets: u32,
+        #[arg(long)]
+        union: bool,
+        #[arg(long)]
+        works: Option<PathBuf>,
     },
     AlignOrg {
         #[arg(long, default_value = "config/snapshot.toml")]
@@ -135,14 +140,27 @@ fn main() -> Result<()> {
             snapshot,
             out,
             buckets,
+            union,
+            works,
         } => {
             let config = Config::load(&config, None)?;
             pool(&config, threads)?;
-            evidence::run(&evidence::Options {
-                snapshot: snapshot.unwrap_or_else(|| config.snapshot_dir()),
-                out: out.unwrap_or_else(|| config.evidence_dir()),
-                buckets,
-            })
+            let snapshot = snapshot.unwrap_or_else(|| config.snapshot_dir());
+            let out = out.unwrap_or_else(|| config.evidence_dir());
+            if union {
+                union::run(&union::Options {
+                    snapshot,
+                    works: works.unwrap_or_else(|| config.out_dir().join("works")),
+                    out: out.join("union"),
+                    buckets,
+                })
+            } else {
+                evidence::run(&evidence::Options {
+                    snapshot,
+                    out,
+                    buckets,
+                })
+            }
         }
         Command::AlignOrg {
             config,
