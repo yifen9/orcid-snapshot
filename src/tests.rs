@@ -658,6 +658,17 @@ url = "https://example.org/input.tar.gz"
 size = 1
 md5 = "00000000000000000000000000000000"
 doi = "10.0000/test"
+
+[ref]
+ror = "ror"
+ror_version = "v0"
+geonames = "geonames"
+geonames_date = "2026-01-01"
+ringgold = "ringgold.csv"
+
+[openalex]
+root = "openalex"
+release = "2026-01-01"
 "#,
             dir.path().display()
         ),

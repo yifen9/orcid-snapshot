@@ -1,8 +1,12 @@
 mod config;
+mod evidence;
 mod extract;
 mod fetch;
 mod io;
+mod norm;
 mod record;
+mod refdata;
+mod table;
 mod tables;
 
 #[cfg(test)]
@@ -38,6 +42,39 @@ enum Command {
         #[arg(long)]
         release: Option<String>,
     },
+    Ref {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        ror: Option<PathBuf>,
+        #[arg(long)]
+        ringgold: Option<PathBuf>,
+        #[arg(long)]
+        geonames: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Evidence {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 256)]
+        buckets: u32,
+    },
+}
+
+fn pool(config: &Config, threads: Option<usize>) -> Result<()> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.unwrap_or(config.threads))
+        .build_global()?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -52,5 +89,37 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Fetch { config, release } => fetch::run(&Config::load(&config, release)?),
+        Command::Ref {
+            config,
+            threads,
+            ror,
+            ringgold,
+            geonames,
+            out,
+        } => {
+            let config = Config::load(&config, None)?;
+            pool(&config, threads)?;
+            refdata::run(&refdata::Options {
+                ror: ror.unwrap_or_else(|| config.ror_dir()),
+                ringgold: ringgold.unwrap_or_else(|| config.ringgold_path()),
+                geonames: geonames.unwrap_or_else(|| config.geonames_dir()),
+                out: out.unwrap_or_else(|| config.ref_dir()),
+            })
+        }
+        Command::Evidence {
+            config,
+            threads,
+            snapshot,
+            out,
+            buckets,
+        } => {
+            let config = Config::load(&config, None)?;
+            pool(&config, threads)?;
+            evidence::run(&evidence::Options {
+                snapshot: snapshot.unwrap_or_else(|| config.snapshot_dir()),
+                out: out.unwrap_or_else(|| config.evidence_dir()),
+                buckets,
+            })
+        }
     }
 }

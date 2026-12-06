@@ -11,6 +11,9 @@ pub struct Config {
     pub release: String,
     pub threads: usize,
     pub releases: BTreeMap<String, Release>,
+    #[serde(rename = "ref")]
+    pub reference: Reference,
+    pub openalex: OpenAlex,
     #[serde(skip)]
     pub sha256: String,
 }
@@ -23,6 +26,30 @@ pub struct Release {
     pub size: u64,
     pub md5: String,
     pub doi: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub ror: PathBuf,
+    pub ror_version: String,
+    pub geonames: PathBuf,
+    pub geonames_date: String,
+    pub ringgold: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAlex {
+    pub root: PathBuf,
+    pub release: String,
+}
+
+fn home(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(dir)) => PathBuf::from(dir).join(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 impl Config {
@@ -52,10 +79,7 @@ impl Config {
     }
 
     pub fn root(&self) -> PathBuf {
-        match (self.root.strip_prefix("~"), std::env::var_os("HOME")) {
-            (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
-            _ => self.root.clone(),
-        }
+        home(&self.root)
     }
 
     pub fn raw_path(&self) -> PathBuf {
@@ -73,5 +97,30 @@ impl Config {
         self.root()
             .join("log")
             .join(format!("{}-{task}.log", self.release))
+    }
+
+    pub fn ror_dir(&self) -> PathBuf {
+        home(&self.reference.ror).join(&self.reference.ror_version)
+    }
+
+    pub fn geonames_dir(&self) -> PathBuf {
+        home(&self.reference.geonames).join(&self.reference.geonames_date)
+    }
+
+    pub fn ringgold_path(&self) -> PathBuf {
+        home(&self.reference.ringgold)
+    }
+
+    pub fn ref_dir(&self) -> PathBuf {
+        self.root().join("ref")
+    }
+
+    pub fn snapshot_dir(&self) -> PathBuf {
+        home(&self.openalex.root).join(&self.openalex.release)
+    }
+
+    pub fn evidence_dir(&self) -> PathBuf {
+        self.root()
+            .join(format!("openalex-{}", self.openalex.release))
     }
 }

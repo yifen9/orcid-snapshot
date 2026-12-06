@@ -15,3 +15,14 @@ url = "https://ndownloader.figshare.com/files/70342863"
 size = 57290954546
 md5 = "a55a16fe0b292bda03cc6016546c8984"
 doi = "10.23640/07243.34697766"
+
+[ref]
+ror = "~/Documents/data/ror"
+ror_version = "v2.16-2026-11-19"
+geonames = "~/Documents/data/geonames"
+geonames_date = "2026-12-05"
+ringgold = "~/Documents/data/wikidata/ringgold-ror-2026-12-06.csv"
+
+[openalex]
+root = "~/Documents/data/openalex"
+release = "2026-10-14"

@@ -17,3 +17,9 @@ extract *args:
 
 fetch *args:
     cargo run --release --locked --quiet -- fetch {{args}}
+
+ref *args:
+    cargo run --release --locked --quiet -- ref {{args}}
+
+evidence *args:
+    cargo run --release --locked --quiet -- evidence {{args}}
