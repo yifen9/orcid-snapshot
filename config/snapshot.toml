@@ -1,0 +1,17 @@
+root = "~/Documents/data/orcid"
+release = "2025-10"
+threads = 8
+
+[releases."2025-10"]
+archive = "ORCID_2025_10_summaries.tar.gz"
+url = "https://ndownloader.figshare.com/files/58834837"
+size = 46328319190
+md5 = "210edf71f4a2bb44dd33aaa3037b3f17"
+doi = "10.23640/07243.30375589"
+
+[releases."2026-10"]
+archive = "ORCID_2026_10_summaries.tar.gz"
+url = "https://ndownloader.figshare.com/files/70342863"
+size = 57290954546
+md5 = "a55a16fe0b292bda03cc6016546c8984"
+doi = "10.23640/07243.34697766"

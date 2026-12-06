@@ -1,0 +1,37 @@
+[package]
+name = "orcid-snapshot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+arrow-array = "60"
+arrow-buffer = "60"
+arrow-schema = "60"
+clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+md-5 = "0.10"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
