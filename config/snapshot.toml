@@ -1,5 +1,5 @@
 root = "~/Documents/data/orcid"
-release = "2025-10"
+release = "2026-10"
 threads = 8
 
 [releases."2025-10"]

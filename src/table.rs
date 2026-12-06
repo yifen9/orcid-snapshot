@@ -1,7 +1,7 @@
 use crate::io::zstd;
 use anyhow::{Context, Result, bail};
 use arrow_array::types::{
-    Float64Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Float32Type, Float64Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanArray, ListArray, PrimitiveArray, RecordBatch,
@@ -174,6 +174,42 @@ pub fn u64s(name: &str, values: Vec<u64>) -> Column {
 
 pub fn f64s(name: &str, values: Vec<f64>) -> Column {
     primitive::<Float64Type>(name, values)
+}
+
+pub fn f32s(name: &str, values: Vec<f32>) -> Column {
+    primitive::<Float32Type>(name, values)
+}
+
+pub fn opt_u16s(name: &str, values: Vec<Option<u16>>) -> Column {
+    nullable::<UInt16Type>(name, values)
+}
+
+pub fn opt_u64s(name: &str, values: Vec<Option<u64>>) -> Column {
+    nullable::<UInt64Type>(name, values)
+}
+
+pub fn lists<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ListArray> {
+    batch
+        .column_by_name(name)
+        .with_context(|| format!("missing column {name}"))?
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .with_context(|| format!("column {name} is not a list"))
+}
+
+pub fn text_list(array: &ListArray, row: usize) -> Result<Vec<String>> {
+    if array.is_null(row) {
+        return Ok(Vec::new());
+    }
+    let inner = array.value(row);
+    let strings = inner
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("list items are not text")?;
+    Ok((0..strings.len())
+        .filter(|&k| strings.is_valid(k))
+        .map(|k| strings.value(k).to_owned())
+        .collect())
 }
 
 pub fn opt_u8s(name: &str, values: Vec<Option<u8>>) -> Column {

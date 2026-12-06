@@ -23,3 +23,13 @@ ref *args:
 
 evidence *args:
     cargo run --release --locked --quiet -- evidence {{args}}
+
+align-org *args:
+    cargo run --release --locked --quiet -- align-org {{args}}
+
+align-place *args:
+    cargo run --release --locked --quiet -- align-place {{args}}
+
+align *args:
+    just align-org {{args}}
+    just align-place {{args}}

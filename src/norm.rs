@@ -9,7 +9,12 @@ fn strip(text: impl Iterator<Item = char>) -> String {
         if !is_combining_mark(c) {
             base = Some(c.script());
             out.push(c);
-        } else if !matches!(base, Some(Script::Latin | Script::Greek | Script::Cyrillic)) {
+        } else if !matches!(
+            base,
+            Some(
+                Script::Latin | Script::Greek | Script::Cyrillic | Script::Arabic | Script::Hebrew
+            )
+        ) {
             out.push(c);
         }
     }
@@ -84,6 +89,25 @@ mod tests {
             norm("भारतीय प्रौद्योगिकी संस्थान, दिल्ली"),
             "भारतीय प्रौद्योगिकी संस्थान दिल्ली"
         );
+    }
+
+    #[test]
+    fn arabic_hamza_and_madda_are_stripped() {
+        assert_eq!(norm("آباد"), norm("اباد"));
+        assert_eq!(norm("آباد"), "اباد");
+        assert_eq!(norm("أحمد إبراهيم"), "احمد ابراهيم");
+        assert_eq!(norm("مُحَمَّد"), "محمد");
+    }
+
+    #[test]
+    fn hebrew_points_are_stripped() {
+        assert_eq!(norm("יְרוּשָׁלַיִם"), "ירושלים");
+        assert_eq!(norm("אוּנִיבֶרְסִיטָה"), norm("אוניברסיטה"));
+    }
+
+    #[test]
+    fn thai_keeps_its_vowel_marks() {
+        assert_eq!(norm("มหาวิทยาลัย"), "มหาวิทยาลัย");
     }
 
     #[test]

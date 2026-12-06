@@ -1,11 +1,18 @@
+mod align;
 mod config;
 mod evidence;
 mod extract;
 mod fetch;
+mod geo;
 mod io;
+mod logit;
+mod mention;
 mod norm;
+mod oa;
+mod place;
 mod record;
 mod refdata;
+mod ror;
 mod table;
 mod tables;
 
@@ -68,6 +75,22 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         buckets: u32,
     },
+    AlignOrg {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
+    AlignPlace {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 fn pool(config: &Config, threads: Option<usize>) -> Result<()> {
@@ -119,6 +142,49 @@ fn main() -> Result<()> {
                 snapshot: snapshot.unwrap_or_else(|| config.snapshot_dir()),
                 out: out.unwrap_or_else(|| config.evidence_dir()),
                 buckets,
+            })
+        }
+        Command::AlignOrg {
+            config,
+            release,
+            threads,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            align::run(&align::Options {
+                snapshot: config.out_dir(),
+                ror: config
+                    .ref_dir()
+                    .join(format!("ror-{}", config.reference.ror_version)),
+                geonames: config
+                    .ref_dir()
+                    .join(format!("geonames-{}", config.reference.geonames_date)),
+                evidence: config.evidence_dir(),
+                out: config.align_dir(),
+                release: config.release_year()?,
+                log: config.log_path("align-org"),
+            })
+        }
+        Command::AlignPlace {
+            config,
+            release,
+            threads,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            place::run(&place::Options {
+                snapshot: config.out_dir(),
+                ror: config
+                    .ref_dir()
+                    .join(format!("ror-{}", config.reference.ror_version)),
+                geonames: config
+                    .ref_dir()
+                    .join(format!("geonames-{}", config.reference.geonames_date)),
+                evidence: config.evidence_dir(),
+                institutions: config.institutions_path(),
+                out: config.align_dir(),
+                release: config.release_year()?,
+                log: config.log_path("align-place"),
             })
         }
     }

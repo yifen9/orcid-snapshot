@@ -119,6 +119,21 @@ impl Config {
         home(&self.openalex.root).join(&self.openalex.release)
     }
 
+    pub fn align_dir(&self) -> PathBuf {
+        self.out_dir().join("align")
+    }
+
+    pub fn institutions_path(&self) -> PathBuf {
+        self.snapshot_dir().join("institutions.parquet")
+    }
+
+    pub fn release_year(&self) -> Result<u16> {
+        self.release
+            .get(..4)
+            .and_then(|y| y.parse().ok())
+            .with_context(|| format!("release {} does not start with a year", self.release))
+    }
+
     pub fn evidence_dir(&self) -> PathBuf {
         self.root()
             .join(format!("openalex-{}", self.openalex.release))
