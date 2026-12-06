@@ -30,6 +30,10 @@ align-org *args:
 align-place *args:
     cargo run --release --locked --quiet -- align-place {{args}}
 
+align-role *args:
+    cargo run --release --locked --quiet -- align-role {{args}}
+
 align *args:
     just align-org {{args}}
     just align-place {{args}}
+    just align-role {{args}}
