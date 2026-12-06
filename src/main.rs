@@ -15,6 +15,7 @@ mod refdata;
 mod ror;
 mod table;
 mod tables;
+mod topic;
 mod union;
 
 #[cfg(test)]
@@ -95,6 +96,26 @@ enum Command {
         release: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
+    },
+    AlignTopic {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        org: Option<PathBuf>,
+        #[arg(long)]
+        embed: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        spill: Option<PathBuf>,
+        #[arg(long)]
+        hide: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        sample_shift: u32,
     },
 }
 
@@ -205,6 +226,36 @@ fn main() -> Result<()> {
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 log: config.log_path("align-place"),
+            })
+        }
+        Command::AlignTopic {
+            config,
+            release,
+            threads,
+            org,
+            embed,
+            out,
+            spill,
+            hide,
+            sample_shift,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            let out = out.unwrap_or_else(|| config.align_dir());
+            topic::run(&topic::Options {
+                affiliations: config.out_dir().join("affiliations"),
+                union: config.evidence_dir().join("union"),
+                topics: config.snapshot_dir().join("topics.parquet"),
+                fields: config.snapshot_dir().join("fields.parquet"),
+                embed: embed
+                    .unwrap_or_else(|| config.root().join("embed").join("bge-m3").join("v2")),
+                org: org.unwrap_or_else(|| config.align_dir()),
+                spill: spill.unwrap_or_else(|| out.join(".topic-spill")),
+                out,
+                hide,
+                release: config.release_year()?,
+                sample_shift,
+                log: config.log_path("align-topic"),
             })
         }
     }

@@ -150,8 +150,22 @@ pub struct Fit {
 }
 
 pub fn fit(data: &Data, dim: usize, lambda: f64) -> Fit {
+    let (weights, loss, iterations) = minimise(dim, |w| data.loss_grad(w, lambda));
+    Fit {
+        weights,
+        loss,
+        iterations,
+        samples: data.len(),
+        options: data.options(),
+    }
+}
+
+pub fn minimise(
+    dim: usize,
+    objective: impl Fn(&[f64]) -> (f64, Vec<f64>),
+) -> (Vec<f64>, f64, usize) {
     let mut w = vec![0.0; dim];
-    let (mut f, mut g) = data.loss_grad(&w, lambda);
+    let (mut f, mut g) = objective(&w);
     let mut ss: Vec<Vec<f64>> = Vec::new();
     let mut ys: Vec<Vec<f64>> = Vec::new();
     let mut iterations = 0;
@@ -191,7 +205,7 @@ pub fn fit(data: &Data, dim: usize, lambda: f64) -> Fit {
         let mut accepted = None;
         for _ in 0..32 {
             let trial: Vec<f64> = w.iter().zip(&dir).map(|(x, d)| x + step * d).collect();
-            let (ft, gt) = data.loss_grad(&trial, lambda);
+            let (ft, gt) = objective(&trial);
             if ft <= f + step * slope / 1024.0 {
                 accepted = Some((trial, ft, gt));
                 break;
@@ -220,13 +234,7 @@ pub fn fit(data: &Data, dim: usize, lambda: f64) -> Fit {
             break;
         }
     }
-    Fit {
-        weights: w,
-        loss: f,
-        iterations,
-        samples: data.len(),
-        options: data.options(),
-    }
+    (w, f, iterations)
 }
 
 #[derive(Clone, Default)]
