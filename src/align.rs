@@ -6,7 +6,7 @@ use crate::mention::{
     TABLES, fold, holdout, key_hash,
 };
 use crate::oa::{self, Oa};
-use crate::ror::{KINDS, OWN_STATUS, Ror, SINGLE, SOURCES, TYPES, country_text};
+use crate::ror::{KINDS, OWN_STATUS, Ror, SOURCES, TYPES, country_text};
 use crate::table::{
     Writer, f32s, flags, opt_strs, opt_u16s, opt_u64s, scan, str_lists, strs, text_at, texts, u8s,
     u16s,
@@ -31,6 +31,10 @@ pub const TOP_COUNTRIES: usize = 32;
 const SALT_SAMPLE: u64 = 1;
 const SALT_KNOCK: u64 = 2;
 const SALT_PRIOR: u64 = 4;
+const SALT_RHO: u64 = 8;
+const STRATUM_MIN: usize = 64;
+const STRATA: usize = SOURCES.len();
+const MID_FORMS: usize = 32;
 
 const F_SHARE: usize = 0;
 const F_SHARE_N: usize = 1;
@@ -50,7 +54,12 @@ const F_CITY: usize = 17;
 const F_ADMIN: usize = 18;
 const F_CITY_MISS: usize = 19;
 const F_VIA: usize = 20;
-const F_TYPE: usize = 21;
+const F_SHARE_NONAME: usize = 21;
+const F_SHARE_NONAME_N: usize = 22;
+const F_CSHARE: usize = 23;
+const F_CSHARE_N: usize = 24;
+const F_CLOGSHARE: usize = 25;
+const F_TYPE: usize = 26;
 const TYPE_BITS: usize = 9;
 const F_NONE: usize = F_TYPE + TYPE_BITS * GROUPS;
 const F_NONE_N: usize = F_NONE + GROUPS;
@@ -72,13 +81,14 @@ pub const E_TEXT: u16 = 32;
 pub const E_TRUNCATED: u16 = 64;
 pub const E_UNDATED: u16 = 128;
 pub const E_OVERTURNED: u16 = 256;
+pub const E_UNTRUSTED: u16 = 512;
 
 pub fn feature_names() -> Vec<String> {
     let mut n: Vec<String> = [
         "share",
         "share_x_log_labelled",
         "unseen_x_log_labelled",
-        "log_share",
+        "log_smoothed_share",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -99,6 +109,11 @@ pub fn feature_names() -> Vec<String> {
             "city_or_region_matches_admin1",
             "city_stated_no_match",
             "via_successor",
+            "share_without_name_when_a_name_matches",
+            "share_without_name_when_a_name_matches_x_log_labelled",
+            "form_city_share",
+            "form_city_share_x_log_labelled",
+            "log_smoothed_form_city_share",
         ]
         .iter()
         .map(|s| s.to_string()),
@@ -139,38 +154,64 @@ pub struct Options {
     pub evidence: PathBuf,
     pub out: PathBuf,
     pub release: u16,
+    pub release_name: String,
     pub log: PathBuf,
 }
 
 #[derive(Default)]
 pub struct FormStats {
     pub start: Vec<u64>,
-    pub entries: Vec<(u32, [f32; 4])>,
-    pub totals: Vec<[f32; 4]>,
+    pub entries: Vec<(u32, [f64; 4])>,
 }
 
 impl FormStats {
-    pub fn build(rows: &[Mention], owns: &[crate::ror::Own], forms: usize) -> Self {
-        let mut tuples: Vec<(u32, u32, u8, f32)> = Vec::new();
-        for m in rows {
-            let own = &owns[m.own as usize];
-            if own.targets.is_empty() {
+    pub fn build(ms: &Mentions) -> Self {
+        Self::keyed(ms, &|i| ms.rows[i].form, ms.forms.len())
+    }
+
+    pub fn keyed(ms: &Mentions, key: &dyn Fn(usize) -> u32, forms: usize) -> Self {
+        let mut raw: Vec<(u32, u64, u32, u8, f64)> = Vec::new();
+        for (i, m) in ms.rows.iter().enumerate() {
+            let label = ms.label(m);
+            let k = key(i);
+            if label.is_empty() || holdout(m.orcid) || k == u32::MAX {
                 continue;
             }
-            let w = 1.0 / own.targets.len() as f32;
-            for &t in &own.targets {
-                tuples.push((m.form, t, fold(m.orcid) as u8, w));
+            let w = 1.0 / label.len() as f64;
+            for &t in label {
+                raw.push((k, m.orcid, t, fold(m.orcid) as u8, w));
             }
         }
-        tuples.par_sort_unstable_by_key(|t| (t.0, t.1, t.2));
+        raw.par_sort_unstable_by(|a, b| {
+            (a.0, a.1, a.2, a.3)
+                .cmp(&(b.0, b.1, b.2, b.3))
+                .then(a.4.total_cmp(&b.4))
+        });
+        let mut start = 0;
+        while start < raw.len() {
+            let mut end = start;
+            let mut total = 0.0;
+            while end < raw.len() && (raw[end].0, raw[end].1) == (raw[start].0, raw[start].1) {
+                total += raw[end].4;
+                end += 1;
+            }
+            for r in &mut raw[start..end] {
+                r.4 /= total;
+            }
+            start = end;
+        }
+        raw.par_sort_unstable_by(|a, b| {
+            (a.0, a.2, a.3)
+                .cmp(&(b.0, b.2, b.3))
+                .then(a.4.total_cmp(&b.4))
+        });
         let mut s = FormStats {
             start: vec![0; forms + 1],
             entries: Vec::new(),
-            totals: vec![[0.0; 4]; forms],
         };
         let mut counts = vec![0u64; forms];
         let mut prev: Option<(u32, u32)> = None;
-        for &(f, r, k, w) in &tuples {
+        for &(f, _, r, k, w) in &raw {
             if prev != Some((f, r)) {
                 s.entries.push((r, [0.0; 4]));
                 counts[f as usize] += 1;
@@ -179,7 +220,6 @@ impl FormStats {
             if let Some(last) = s.entries.last_mut() {
                 last.1[k as usize] += w;
             }
-            s.totals[f as usize][k as usize] += w;
         }
         let mut acc = 0u64;
         for (f, c) in counts.iter().enumerate() {
@@ -192,26 +232,34 @@ impl FormStats {
 
     pub fn of(&self, form: u32, exclude: Option<usize>) -> (f32, Vec<(u32, f32)>) {
         let f = form as usize;
-        if f + 1 >= self.start.len() {
+        if form == u32::MAX || f + 1 >= self.start.len() {
             return (0.0, Vec::new());
         }
-        let sum = |c: &[f32; 4]| -> f32 {
-            c.iter()
+        let mut list: Vec<(u32, f64)> = Vec::new();
+        let mut n = 0.0;
+        for (r, c) in &self.entries[self.start[f] as usize..self.start[f + 1] as usize] {
+            let v: f64 = c
+                .iter()
                 .enumerate()
                 .filter(|(k, _)| Some(*k) != exclude)
                 .map(|(_, v)| v)
-                .sum()
-        };
-        let n = sum(&self.totals[f]);
+                .sum();
+            if v <= 0.0 {
+                continue;
+            }
+            n += v;
+            match list.last_mut() {
+                Some(last) if last.0 == *r => last.1 += v,
+                _ => list.push((*r, v)),
+            }
+        }
         if n <= 0.0 {
             return (0.0, Vec::new());
         }
-        let list = self.entries[self.start[f] as usize..self.start[f + 1] as usize]
-            .iter()
-            .map(|(r, c)| (*r, sum(c) / n))
-            .filter(|x| x.1 > 0.0)
-            .collect();
-        (n, list)
+        (
+            n as f32,
+            list.into_iter().map(|(r, v)| (r, (v / n) as f32)).collect(),
+        )
     }
 }
 
@@ -298,6 +346,7 @@ pub struct Cand {
     pub kind: u8,
     pub hits: u8,
     pub share: f32,
+    pub city_share: f32,
     pub oa: f32,
     pub rel: f32,
     pub cos: f32,
@@ -306,12 +355,14 @@ pub struct Cand {
     pub oa_only: bool,
     pub city: bool,
     pub admin: bool,
+    pub sel: [bool; 2],
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Built {
     pub cands: Vec<Cand>,
     pub n: f32,
+    pub n_city: f32,
     pub any_name: bool,
     pub has_oa: bool,
     pub active: u8,
@@ -324,6 +375,8 @@ pub struct Ctx<'a> {
     pub ror: &'a Ror,
     pub gaz: &'a Gazetteer,
     pub stats: &'a FormStats,
+    pub city_stats: &'a FormStats,
+    pub city_key: &'a [u32],
     pub oa: &'a Oa,
     pub text: &'a Text,
 }
@@ -343,6 +396,24 @@ fn entry(cands: &mut Vec<Cand>, ror: u32) -> &mut Cand {
     &mut cands[pos]
 }
 
+fn choose(
+    cands: &mut [Cand],
+    v: usize,
+    score: impl Fn(&Cand) -> f32,
+    eligible: impl Fn(&Cand) -> bool,
+) -> bool {
+    let mut order: Vec<usize> = (0..cands.len()).filter(|&k| eligible(&cands[k])).collect();
+    order.sort_by(|&a, &x| {
+        score(&cands[x])
+            .total_cmp(&score(&cands[a]))
+            .then(cands[a].ror.cmp(&cands[x].ror))
+    });
+    for &k in order.iter().take(KEEP) {
+        cands[k].sel[v] = true;
+    }
+    order.len() > KEEP
+}
+
 fn kind_score(kind: u8) -> f32 {
     match kind {
         1 | 2 => 1.0,
@@ -354,7 +425,7 @@ fn kind_score(kind: u8) -> f32 {
 
 impl Ctx<'_> {
     pub fn contributes(&self, m: &Mention) -> bool {
-        !self.mentions.own(m).targets.is_empty()
+        !self.mentions.label(m).is_empty() && !holdout(m.orcid)
     }
 
     pub fn build(&self, idx: usize, masked: bool) -> Built {
@@ -363,7 +434,7 @@ impl Ctx<'_> {
         let mut b = Built::default();
         let mut cands: Vec<Cand> = Vec::new();
         if !masked {
-            for &t in &own.targets {
+            for &t in self.mentions.label(m) {
                 let c = entry(&mut cands, t);
                 c.own = true;
                 c.oa_only = false;
@@ -396,6 +467,13 @@ impl Ctx<'_> {
             c.oa_only = false;
             c.share = s;
         }
+        let (n_city, city_shares) = self.city_stats.of(self.city_key[idx], exclude);
+        b.n_city = n_city;
+        for (r, s) in city_shares {
+            if let Some(c) = cands.iter_mut().find(|c| c.ror == r) {
+                c.city_share = s;
+            }
+        }
         for &(r, cos) in self.text.of(m.name, m.country) {
             let c = entry(&mut cands, r);
             c.oa_only = false;
@@ -421,18 +499,24 @@ impl Ctx<'_> {
                 }
             }
         }
-        if cands.len() > KEEP {
-            let score = |c: &Cand| -> f32 {
-                if c.own {
-                    1024.0
-                } else {
-                    c.share + kind_score(c.kind) + c.oa + c.rel / 2.0 + c.cos
-                }
-            };
-            cands.sort_by(|a, x| score(x).total_cmp(&score(a)).then(a.ror.cmp(&x.ror)));
-            cands.truncate(KEEP);
-            b.truncated = true;
-        }
+        let full = |c: &Cand| -> f32 {
+            if c.own {
+                1024.0
+            } else {
+                c.share + kind_score(c.kind) + c.oa + c.rel / 2.0 + c.cos
+            }
+        };
+        let internal = |c: &Cand| -> f32 {
+            if c.own {
+                1024.0
+            } else {
+                c.share + kind_score(c.kind) + c.cos
+            }
+        };
+        let cut_full = choose(&mut cands, 0, full, |_| true);
+        let cut_internal = choose(&mut cands, 1, internal, |c| !c.oa_only);
+        b.truncated = cut_full || cut_internal;
+        cands.retain(|c| c.sel[0] || c.sel[1]);
         cands.sort_by_key(|c| c.ror);
         for c in cands.iter_mut() {
             for &g in &self.ror.locations[c.ror as usize] {
@@ -459,7 +543,7 @@ pub fn options(b: &Built, m: &Mention, ror: &Ror, internal: bool) -> (Vec<usize>
     let mut keep = Vec::new();
     let mut out: Vec<Sparse> = Vec::new();
     for (k, c) in b.cands.iter().enumerate() {
-        if internal && c.oa_only {
+        if !c.sel[usize::from(internal)] {
             continue;
         }
         keep.push(k);
@@ -468,7 +552,7 @@ pub fn options(b: &Built, m: &Mention, ror: &Ror, internal: bool) -> (Vec<usize>
         x.push(f(F_SHARE, c.share));
         if b.n > 0.0 {
             x.push(f(F_SHARE_N, c.share * ln_n));
-            x.push(f(F_LOGSHARE, (c.share + FLOOR).ln()));
+            x.push(f(F_LOGSHARE, ((c.share * b.n + 1.0) / (b.n + 1.0)).ln()));
             if c.share == 0.0 {
                 x.push(f(F_UNSEEN, ln_n));
             }
@@ -509,6 +593,19 @@ pub fn options(b: &Built, m: &Mention, ror: &Ror, internal: bool) -> (Vec<usize>
         if c.via {
             x.push(f(F_VIA, 1.0));
         }
+        if b.any_name && c.kind == 0 && c.share > 0.0 {
+            x.push(f(F_SHARE_NONAME, c.share));
+            x.push(f(F_SHARE_NONAME_N, c.share * ln_n));
+        }
+        if b.n_city > 0.0 {
+            let ln_c = (1.0 + b.n_city).ln();
+            x.push(f(F_CSHARE, c.city_share));
+            x.push(f(F_CSHARE_N, c.city_share * ln_c));
+            x.push(f(
+                F_CLOGSHARE,
+                ((c.city_share * b.n_city + 1.0) / (b.n_city + 1.0)).ln(),
+            ));
+        }
         let types = ror.types[c.ror as usize];
         for t in 0..TYPE_BITS {
             if types & (1 << t) != 0 {
@@ -544,8 +641,12 @@ pub fn utilities(opts: &[Sparse], w: &[f64]) -> Vec<f64> {
 
 pub struct Model {
     pub weights: Vec<f64>,
-    pub rho: f64,
+    pub rho: [f64; STRATA],
     pub shift: [f64; GROUPS],
+}
+
+pub fn stratum(m: &Mention) -> usize {
+    usize::from(m.source).min(STRATA - 1)
 }
 
 pub struct Posterior {
@@ -553,21 +654,22 @@ pub struct Posterior {
     pub p: Vec<f64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn posterior(
     b: &Built,
     m: &Mention,
     targets: &[u32],
-    labelled: bool,
+    shifted: bool,
     ror: &Ror,
     model: &Model,
     internal: bool,
+    rho: f64,
 ) -> Posterior {
     let (keep, opts) = options(b, m, ror, internal);
     let mut u = utilities(&opts, &model.weights);
     let k = keep.len();
-    if !labelled {
+    if shifted {
         u[k] += model.shift[m.group()];
-        u[k + 1] += model.shift[m.group()];
     }
     softmax(&mut u);
     if !targets.is_empty() {
@@ -578,7 +680,7 @@ pub fn posterior(
                 agree[j] = share;
             }
         }
-        logit::evidence_posterior(&mut u, &agree, model.rho);
+        logit::evidence_posterior(&mut u, &agree, rho);
     }
     Posterior { keep, p: u }
 }
@@ -591,7 +693,7 @@ pub fn training_target(b: &mut Built, truth: u32, knock: bool, internal: bool) -
         .cands
         .iter()
         .enumerate()
-        .filter(|(_, c)| !(internal && c.oa_only))
+        .filter(|(_, c)| c.sel[usize::from(internal)])
         .map(|(k, _)| k)
         .collect();
     if knock {
@@ -632,7 +734,8 @@ pub fn metric_keys(m: &Mention) -> Vec<(u8, String)> {
 
 struct Trained {
     fit: Fit,
-    rho: f64,
+    rho: [f64; STRATA],
+    rho_n: [usize; STRATA],
     prior: f64,
     shift: [f64; GROUPS],
     shares: [f64; GROUPS],
@@ -650,7 +753,7 @@ fn train(ctx: &Ctx, sample: &[u32], internal: bool, log: &Log) -> Trained {
             let mut other = 0;
             for &i in chunk {
                 let m = &rows[i as usize];
-                let truth = ctx.mentions.own(m).targets[0];
+                let truth = ctx.mentions.label(m)[0];
                 let knock = key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT);
                 let mut b = ctx.build(i as usize, true);
                 let t = training_target(&mut b, truth, knock, internal);
@@ -681,23 +784,11 @@ fn train(ctx: &Ctx, sample: &[u32], internal: bool, log: &Log) -> Trained {
         "fit: loss {:.5} after {} iterations",
         fit.loss, fit.iterations
     ));
-    let evidence: Vec<(f64, f64)> = (0..data.len())
-        .into_par_iter()
-        .filter(|&s| {
-            let m = &rows[sample[s] as usize];
-            !key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT)
-        })
-        .map(|s| {
-            let p = data.probabilities(s, &fit.weights);
-            let t = data.target[s] as usize;
-            (p[t], 1.0 / p.len() as f64)
-        })
-        .collect();
-    let rho = logit::em_reliability(&evidence);
-    let prior = (knocked + other) as f64 / data.len().max(1) as f64;
+    let prior = knocked as f64 / data.len().max(1) as f64;
     Trained {
         fit,
-        rho,
+        rho: [0.0; STRATA],
+        rho_n: [0; STRATA],
         prior,
         shift: [0.0; GROUPS],
         shares: [0.0; GROUPS],
@@ -706,21 +797,27 @@ fn train(ctx: &Ctx, sample: &[u32], internal: bool, log: &Log) -> Trained {
     }
 }
 
+fn model_of(t: &Trained) -> Model {
+    Model {
+        weights: t.fit.weights.clone(),
+        rho: t.rho,
+        shift: t.shift,
+    }
+}
+
 fn reestimate_prior(ctx: &Ctx, unlabelled: &[u32], t: &mut Trained, internal: bool) {
     let rows = &ctx.mentions.rows;
     let model = Model {
-        weights: t.fit.weights.clone(),
-        rho: t.rho,
         shift: [0.0; GROUPS],
+        ..model_of(t)
     };
     let p: Vec<(usize, f64)> = unlabelled
         .par_iter()
         .map(|&i| {
             let m = &rows[i as usize];
             let b = ctx.build(i as usize, false);
-            let post = posterior(&b, m, &[], true, ctx.ror, &model, internal);
-            let k = post.keep.len();
-            (m.group(), post.p[k] + post.p[k + 1])
+            let post = posterior(&b, m, &[], false, ctx.ror, &model, internal, 0.0);
+            (m.group(), post.p[post.keep.len()])
         })
         .collect();
     for g in 0..GROUPS {
@@ -734,10 +831,118 @@ fn reestimate_prior(ctx: &Ctx, unlabelled: &[u32], t: &mut Trained, internal: bo
     }
 }
 
+fn claim_agreement(b: &Built, post: &Posterior, targets: &[u32]) -> f64 {
+    let share = 1.0 / targets.len().max(1) as f64;
+    post.keep
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| targets.contains(&b.cands[**c].ror))
+        .map(|(j, _)| post.p[j] * share)
+        .sum::<f64>()
+        .min(1.0)
+}
+
+fn reliability(ctx: &Ctx, pool: &[u32], t: &mut Trained, internal: bool) {
+    let rows = &ctx.mentions.rows;
+    let model = model_of(t);
+    let ev: Vec<(usize, f64, f64)> = pool
+        .par_iter()
+        .map(|&i| {
+            let m = &rows[i as usize];
+            let targets = ctx.mentions.label(m);
+            let b = ctx.build(i as usize, false);
+            let shifted = targets.len() != 1;
+            let post = posterior(&b, m, &[], shifted, ctx.ror, &model, internal, 0.0);
+            let agree = claim_agreement(&b, &post, targets);
+            (stratum(m), agree, 1.0 / post.p.len() as f64)
+        })
+        .collect();
+    let pick = |f: &dyn Fn(usize) -> bool| -> Vec<(f64, f64)> {
+        ev.iter().filter(|x| f(x.0)).map(|x| (x.1, x.2)).collect()
+    };
+    let pooled = logit::em_reliability(&pick(&|_| true));
+    for k in 0..STRATA {
+        let list = pick(&|s| s == k);
+        t.rho_n[k] = list.len();
+        t.rho[k] = if list.len() >= STRATUM_MIN {
+            logit::em_reliability(&list)
+        } else {
+            pooled
+        };
+    }
+}
+
+type Mid = HashMap<u32, (u64, u64, f64)>;
+type Wrong = (u64, u32, u32, f64, f64, bool);
+
 #[derive(Clone, Default)]
 struct Eval {
     full: Groups,
     internal: Groups,
+    mid: [Mid; 2],
+    wrong: [Vec<Wrong>; 2],
+}
+
+fn keep_wrong(mut a: Vec<Wrong>, b: Vec<Wrong>) -> Vec<Wrong> {
+    a.extend(b);
+    a.sort_by_key(|x| (x.0, x.1));
+    a.truncate(MID_FORMS);
+    a
+}
+
+fn wrong_json(ctx: &Ctx, list: &[Wrong]) -> Value {
+    let ms = ctx.mentions;
+    Value::Array(
+        list.iter()
+            .map(|&(_, i, top, p_top, p_truth, listed)| {
+                let m = &ms.rows[i as usize];
+                json!({
+                    "orcid": ms.orcid_text(m.orcid),
+                    "put_code": m.put_code,
+                    "group": Mention::group_name(m.group()),
+                    "form": ms.strings.text(m.name),
+                    "country": country_text(m.country),
+                    "city": ms.strings.text(m.city),
+                    "source": source_name(m.source),
+                    "truth": ctx.ror.ids[ms.label(m)[0] as usize],
+                    "truth_listed": listed,
+                    "top": ctx.ror.ids[top as usize],
+                    "p_top": p_top,
+                    "p_truth": p_truth,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn merge_mid(mut a: Mid, b: Mid) -> Mid {
+    for (k, v) in b {
+        let e = a.entry(k).or_default();
+        e.0 += v.0;
+        e.1 += v.1;
+        e.2 += v.2;
+    }
+    a
+}
+
+fn mid_json(ms: &Mentions, mid: &Mid) -> Value {
+    let mut list: Vec<(&u32, &(u64, u64, f64))> = mid.iter().collect();
+    list.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    list.truncate(MID_FORMS);
+    Value::Array(
+        list.into_iter()
+            .map(|(f, v)| {
+                let (name, cc) = ms.forms[*f as usize];
+                json!({
+                    "form": ms.strings.text(name),
+                    "country": country_text(cc),
+                    "n": v.0,
+                    "accuracy": v.1 as f64 / v.0.max(1) as f64,
+                    "confidence": v.2 / v.0.max(1) as f64,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn evaluate(ctx: &Ctx, models: &[Model; 2], holdout_rows: &[u32]) -> Eval {
@@ -748,13 +953,12 @@ fn evaluate(ctx: &Ctx, models: &[Model; 2], holdout_rows: &[u32]) -> Eval {
             let mut e = Eval::default();
             for &i in chunk {
                 let m = &rows[i as usize];
-                let truth = ctx.mentions.own(m).targets[0];
+                let truth = ctx.mentions.label(m)[0];
                 let keys = metric_keys(m);
                 let b = ctx.build(i as usize, true);
                 for (v, model) in models.iter().enumerate() {
-                    let post = posterior(&b, m, &[], true, ctx.ror, model, v == 1);
+                    let post = posterior(&b, m, &[], false, ctx.ror, model, v == 1, 0.0);
                     let k = post.keep.len();
-                    let named: Vec<f64> = post.p[..k].to_vec();
                     let truth_pos = post.keep.iter().position(|&c| b.cands[c].ror == truth);
                     let p_truth = truth_pos.map_or(post.p[k + 1], |j| post.p[j]);
                     let (top, p_top) = post
@@ -762,20 +966,88 @@ fn evaluate(ctx: &Ctx, models: &[Model; 2], holdout_rows: &[u32]) -> Eval {
                         .iter()
                         .enumerate()
                         .fold((0, -1.0), |a, (j, &p)| if p > a.1 { (j, p) } else { a });
-                    let correct = truth_pos == Some(top) && top < named.len();
+                    let correct = truth_pos == Some(top) && top < k;
+                    if (THRESHOLDS[0]..THRESHOLDS[3]).contains(&p_top) {
+                        let x = e.mid[v].entry(m.form).or_default();
+                        x.0 += 1;
+                        x.1 += u64::from(correct);
+                        x.2 += p_top;
+                        if !correct && top < k {
+                            e.wrong[v].push((
+                                key_hash(m, SALT_SAMPLE ^ SALT_RHO),
+                                i,
+                                b.cands[post.keep[top]].ror,
+                                p_top,
+                                p_truth,
+                                truth_pos.is_some(),
+                            ));
+                        }
+                    }
                     let g = if v == 0 { &mut e.full } else { &mut e.internal };
                     g.add(&keys, p_top, correct, p_truth);
                 }
             }
             e
         })
-        .reduce(Eval::default, |a, b| Eval {
-            full: a.full.merge(b.full),
-            internal: a.internal.merge(b.internal),
+        .reduce(Eval::default, |a, b| {
+            let [a0, a1] = a.mid;
+            let [b0, b1] = b.mid;
+            let [w0, w1] = a.wrong;
+            let [x0, x1] = b.wrong;
+            Eval {
+                full: a.full.merge(b.full),
+                internal: a.internal.merge(b.internal),
+                mid: [merge_mid(a0, b0), merge_mid(a1, b1)],
+                wrong: [keep_wrong(w0, x0), keep_wrong(w1, x1)],
+            }
         })
 }
 
-type Row = (u32, f32, f32, bool, u8, f32, f32, f32, f32, bool);
+pub fn distinct(held: &[u32], key: impl Fn(u32) -> (u64, u32, u32)) -> Vec<u32> {
+    let mut keyed: Vec<((u64, u32, u32), u32)> = held.iter().map(|&i| (key(i), i)).collect();
+    keyed.sort_unstable();
+    keyed.dedup_by_key(|x| x.0);
+    let mut out: Vec<u32> = keyed.into_iter().map(|x| x.1).collect();
+    out.sort_unstable();
+    out
+}
+
+fn claims(ctx: &Ctx, models: &[Model; 2], held: &[u32]) -> Value {
+    let rows = &ctx.mentions.rows;
+    let sums = held
+        .par_iter()
+        .map(|&i| {
+            let m = &rows[i as usize];
+            let targets = &ctx.mentions.own(m).targets;
+            let b = ctx.build(i as usize, true);
+            let mut out = [0.0f64; 4];
+            for (v, model) in models.iter().enumerate() {
+                let post = posterior(&b, m, &[], true, ctx.ror, model, v == 1, 0.0);
+                let k = post.keep.len();
+                let top = (0..k).max_by(|&a, &x| post.p[a].total_cmp(&post.p[x]));
+                let hit = top.is_some_and(|j| {
+                    targets.contains(&b.cands[post.keep[j]].ror)
+                        && post.p[j] >= post.p[k]
+                        && post.p[j] >= post.p[k + 1]
+                });
+                out[2 * v] = f64::from(u8::from(hit));
+                out[2 * v + 1] = claim_agreement(&b, &post, targets);
+            }
+            out
+        })
+        .reduce(
+            || [0.0; 4],
+            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
+        );
+    let n = held.len().max(1) as f64;
+    json!({
+        "n": held.len(),
+        "full": {"top_is_claim": sums[0] / n, "mean_p_claim": sums[1] / n},
+        "internal": {"top_is_claim": sums[2] / n, "mean_p_claim": sums[3] / n},
+    })
+}
+
+type Row = (u32, f32, f32, bool, u8, f32, f32, f32, f32, bool, f32);
 
 struct Out {
     cands: Vec<Row>,
@@ -790,24 +1062,52 @@ struct Out {
 fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Out {
     let m = &ctx.mentions.rows[idx];
     let own = ctx.mentions.own(m);
-    let labelled = own.status == SINGLE;
+    let label = ctx.mentions.label(m);
+    let shifted = label.len() != 1;
+    let trusted = ctx.mentions.trusted_claim(m);
+    let rho = |model: &Model| {
+        if label.is_empty() {
+            0.0
+        } else {
+            model.rho[stratum(m)]
+        }
+    };
     let b = ctx.build(idx, false);
-    let full = posterior(&b, m, &own.targets, labelled, ctx.ror, &models[0], false);
-    let internal = posterior(&b, m, &own.targets, labelled, ctx.ror, &models[1], true);
-    let mut p_int = vec![0.0f32; b.cands.len()];
-    for (j, &c) in internal.keep.iter().enumerate() {
-        p_int[c] = internal.p[j] as f32;
+    let full = posterior(
+        &b,
+        m,
+        label,
+        shifted,
+        ctx.ror,
+        &models[0],
+        false,
+        rho(&models[0]),
+    );
+    let internal = posterior(
+        &b,
+        m,
+        label,
+        shifted,
+        ctx.ror,
+        &models[1],
+        true,
+        rho(&models[1]),
+    );
+    let mut p = [vec![0.0f32; b.cands.len()], vec![0.0f32; b.cands.len()]];
+    for (v, post) in [&full, &internal].iter().enumerate() {
+        for (j, &c) in post.keep.iter().enumerate() {
+            p[v][c] = post.p[j] as f32;
+        }
     }
-    let mut cands: Vec<_> = full
-        .keep
+    let mut cands: Vec<_> = b
+        .cands
         .iter()
         .enumerate()
-        .map(|(j, &c)| {
-            let x = &b.cands[c];
+        .map(|(c, x)| {
             (
                 x.ror,
-                full.p[j] as f32,
-                p_int[c],
+                p[0][c],
+                p[1][c],
                 x.own,
                 x.kind,
                 x.share,
@@ -815,16 +1115,24 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Out {
                 x.rel,
                 x.cos,
                 x.city,
+                x.city_share,
             )
         })
         .collect();
-    cands.sort_by(|a, x| x.1.total_cmp(&a.1).then(a.0.cmp(&x.0)));
+    cands.sort_by(|a, x| {
+        x.1.total_cmp(&a.1)
+            .then(x.2.total_cmp(&a.2))
+            .then(a.0.cmp(&x.0))
+    });
     let k = full.keep.len();
     let ki = internal.keep.len();
     let mut flags = 0u16;
     if !own.targets.is_empty() {
         flags |= E_OWN;
-        if cands.first().is_none_or(|c| !c.3) {
+        if !trusted {
+            flags |= E_UNTRUSTED;
+        }
+        if !label.is_empty() && cands.first().is_none_or(|c| !c.3) {
             flags |= E_OVERTURNED;
         }
     }
@@ -850,7 +1158,7 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Out {
         flags |= E_UNDATED;
     }
     Out {
-        top: cands.first().map(|c| (c.0, c.1)),
+        top: cands.first().filter(|c| c.1 > 0.0).map(|c| (c.0, c.1)),
         cands,
         p_none: [full.p[k] as f32, internal.p[ki] as f32],
         p_other: [full.p[k + 1] as f32, internal.p[ki + 1] as f32],
@@ -1012,6 +1320,19 @@ fn write_chunk(
                 })
                 .collect::<Vec<Vec<String>>>(),
         ),
+        str_lists(
+            "own_trusted_rors",
+            &rows
+                .iter()
+                .map(|m| {
+                    mentions
+                        .label(m)
+                        .iter()
+                        .map(|&t| ror_id(t).to_owned())
+                        .collect()
+                })
+                .collect::<Vec<Vec<String>>>(),
+        ),
         opt_u16s(
             "window_start",
             rows.iter()
@@ -1060,6 +1381,7 @@ fn write_chunk(
     let mut c_orcid = Vec::with_capacity(total);
     let mut c_put = Vec::with_capacity(total);
     let mut c_host = Vec::with_capacity(total);
+    let mut c_table = Vec::with_capacity(total);
     let mut rank = Vec::with_capacity(total);
     let mut ror = Vec::with_capacity(total);
     let mut p = Vec::with_capacity(total);
@@ -1071,11 +1393,13 @@ fn write_chunk(
     let mut rel = Vec::with_capacity(total);
     let mut cos = Vec::with_capacity(total);
     let mut city = Vec::with_capacity(total);
+    let mut city_share = Vec::with_capacity(total);
     for (k, o) in outs.iter().enumerate() {
         for (r, c) in o.cands.iter().enumerate() {
             c_orcid.push(orcids[k].as_str());
             c_put.push(puts[k]);
             c_host.push(hosts[k]);
+            c_table.push(TABLES[rows[k].table as usize]);
             rank.push(r as u8 + 1);
             ror.push(ror_id(c.0));
             p.push(c.1);
@@ -1087,6 +1411,7 @@ fn write_chunk(
             rel.push(c.7);
             cos.push(c.8);
             city.push(c.9);
+            city_share.push(c.10);
         }
     }
     if total > 0 {
@@ -1094,6 +1419,7 @@ fn write_chunk(
             strs("orcid", c_orcid),
             opt_u64s("put_code", c_put),
             opt_u16s("host_index", c_host),
+            strs("table", c_table),
             u8s("rank", rank),
             strs("ror", ror),
             f32s("p", p),
@@ -1101,6 +1427,7 @@ fn write_chunk(
             flags("own", own),
             opt_strs("name_kind", kind),
             f32s("form_share", share),
+            f32s("form_city_share", city_share),
             f32s("oa_share", oa),
             f32s("oa_related", rel),
             f32s("text_cosine", cos),
@@ -1108,6 +1435,22 @@ fn write_chunk(
         ])?;
     }
     Ok(())
+}
+
+pub fn form_city_keys(ms: &Mentions) -> (Vec<u32>, usize) {
+    let mut map: HashMap<(u32, u32), u32> = HashMap::new();
+    let keys = ms
+        .rows
+        .iter()
+        .map(|m| {
+            if m.city == 0 {
+                return u32::MAX;
+            }
+            let next = map.len() as u32;
+            *map.entry((m.form, m.city)).or_insert(next)
+        })
+        .collect();
+    (keys, map.len())
 }
 
 pub fn org_oa(dir: &Path, rows: &[Mention], ror: &Ror, release: u16) -> Result<Oa> {
@@ -1156,7 +1499,21 @@ pub fn run(o: &Options) -> Result<()> {
         &ror,
     )?;
     log.line(&format!("text neighbours: {} forms", text.map.len()));
-    let stats = FormStats::build(&mentions.rows, &mentions.owns, mentions.forms.len());
+    let untrusted = mentions
+        .rows
+        .par_iter()
+        .filter(|m| !mentions.trusted_claim(m))
+        .count();
+    log.line(&format!(
+        "mentions with a crosswalk target failing a country check: {untrusted}"
+    ));
+    let stats = FormStats::build(&mentions);
+    let (city_key, city_keys) = form_city_keys(&mentions);
+    let city_stats = FormStats::keyed(&mentions, &|i| city_key[i], city_keys);
+    log.line(&format!(
+        "form and city keys {city_keys}, stats entries {}",
+        city_stats.entries.len()
+    ));
     log.line(&format!("form stats: {} entries", stats.entries.len()));
     let oa = org_oa(&o.evidence, &mentions.rows, &ror, o.release)?;
     log.line(&format!("openalex: {} entries", oa.entries.len()));
@@ -1166,11 +1523,13 @@ pub fn run(o: &Options) -> Result<()> {
         ror: &ror,
         gaz: &gaz,
         stats: &stats,
+        city_stats: &city_stats,
+        city_key: &city_key,
         oa: &oa,
         text: &text,
     };
     let rows = &mentions.rows;
-    let labelled = |m: &Mention| mentions.own(m).status == SINGLE;
+    let labelled = |m: &Mention| mentions.label(m).len() == 1;
     let train_pool: Vec<(u64, u32)> = rows
         .par_iter()
         .enumerate()
@@ -1193,29 +1552,51 @@ pub fn run(o: &Options) -> Result<()> {
         .filter(|(_, m)| labelled(m) && holdout(m.orcid))
         .map(|(k, _)| k as u32)
         .collect();
+    let rho_pool_all: Vec<(u64, u32)> = rows
+        .par_iter()
+        .enumerate()
+        .filter(|(_, m)| !mentions.label(m).is_empty() && !holdout(m.orcid))
+        .map(|(k, m)| (key_hash(m, SALT_RHO), k as u32))
+        .collect();
+    let rho_size = rho_pool_all.len();
+    let rho_pool = select(rho_pool_all, SAMPLE);
+    let held_untrusted: Vec<u32> = rows
+        .par_iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            holdout(m.orcid) && !mentions.own(m).targets.is_empty() && !mentions.trusted_claim(m)
+        })
+        .map(|(k, _)| k as u32)
+        .collect();
+    let distinct_key = |i: u32| {
+        let m = &rows[i as usize];
+        (m.orcid, m.form, 0)
+    };
+    let held_distinct = distinct(&held, distinct_key);
     log.line(&format!(
-        "labelled pool {pool_size}, sample {}, unlabelled pool {un_size}, sample {}, held out {}",
+        "labelled pool {pool_size}, sample {}, unlabelled pool {un_size}, sample {}, held out {} ({} distinct person and form), reliability pool {rho_size}, held-out untrusted claims {}",
         sample.len(),
         unlabelled.len(),
-        held.len()
+        held.len(),
+        held_distinct.len(),
+        held_untrusted.len()
     ));
     let mut trained = Vec::new();
     for internal in [false, true] {
         let mut tr = train(&ctx, &sample, internal, &log);
         reestimate_prior(&ctx, &unlabelled, &mut tr, internal);
+        reliability(&ctx, &rho_pool, &mut tr, internal);
         log.line(&format!(
-            "rho {:.4}, none prior {:.4} -> {:?}",
+            "rho {:?}, none prior {:.4} -> {:?}",
             tr.rho, tr.prior, tr.shares
         ));
         trained.push(tr);
     }
     lap("fit", &mut t);
-    let models: [Model; 2] = [0, 1].map(|k| Model {
-        weights: trained[k].fit.weights.clone(),
-        rho: trained[k].rho,
-        shift: trained[k].shift,
-    });
+    let models: [Model; 2] = [0, 1].map(|k| model_of(&trained[k]));
     let eval = evaluate(&ctx, &models, &held);
+    let eval_distinct = evaluate(&ctx, &models, &held_distinct);
+    let claim_stats = claims(&ctx, &models, &held_untrusted);
     log.line(&format!(
         "held out: full acc {:.4} ll {:.4} ece {:.4}; internal acc {:.4} ll {:.4} ece {:.4}",
         eval.full.all.correct as f64 / eval.full.all.n.max(1) as f64,
@@ -1277,14 +1658,21 @@ pub fn run(o: &Options) -> Result<()> {
         for g in 0..GROUPS {
             shares.insert(
                 Mention::group_name(g),
-                json!({"absent_share": tr.shares[g], "logit_shift": tr.shift[g]}),
+                json!({"none_share": tr.shares[g], "logit_shift": tr.shift[g]}),
+            );
+        }
+        let mut rho = serde_json::Map::new();
+        for (k, source) in SOURCES.iter().enumerate() {
+            rho.insert(
+                (*source).to_owned(),
+                json!({"rho": tr.rho[k], "n": tr.rho_n[k]}),
             );
         }
         json!({
             "weights": w,
-            "rho": tr.rho,
-            "training_absent_prior": tr.prior,
-            "unlabelled_absent_prior": shares,
+            "rho": rho,
+            "training_none_prior": tr.prior,
+            "unlabelled_none_prior": shares,
             "loss": tr.fit.loss,
             "iterations": tr.fit.iterations,
             "samples": tr.fit.samples,
@@ -1297,20 +1685,26 @@ pub fn run(o: &Options) -> Result<()> {
     write_json(
         &o.out.join("org_model.json"),
         &json!({
-            "release": o.release,
+            "release": o.release_name,
+            "open_end_year": o.release,
             "inputs": {
                 "snapshot": o.snapshot, "ror": o.ror, "geonames": o.geonames,
                 "evidence": o.evidence, "text_neighbors": !text.map.is_empty(),
             },
             "scheme": {
-                "folds": "4 folds by splitmix64(orcid code) & 3; a mention whose own id resolves uses only the other folds in its form share",
-                "holdout": "persons with (splitmix64(orcid code) >> 8) & 15 == 0 are excluded from all fitting",
+                "trust": "a crosswalk target of an own id is trusted for a mention when the mention states no country or states one of the target's ROR countries, and at least half of the non-held-out mentions carrying that id and stating a country state one of them; an untrusted target is kept in own_rors but enters nothing: labels, form shares, training, candidates and own-id evidence use own_trusted_rors only",
+                "form_share": "the distribution of trusted labels among other persons' mentions with the same form; each person counts once per form, split evenly over their labels, so form_labelled counts persons",
+                "form_city_share": "the same cross-fitted person share computed over mentions with the same form and stated city",
+                "folds": "4 folds by splitmix64(orcid code) & 3; a non-held-out mention with a trusted label uses only the other folds in its form share",
+                "holdout": "persons with (splitmix64(orcid code) >> 8) & 15 == 0 are excluded from all fitting, from the form shares and from the trust vote",
                 "knockout": format!("1/{KNOCKOUT} of training mentions lose their true candidate and target none"),
-                "prior_shift": "EM on unlabelled mentions re-estimates the share of mass outside the listed candidates (none plus other) per table and section; the shift is added to both none and other",
+                "prior_shift": "EM on unlabelled mentions re-estimates the none prior per table and section; other stays the masked model's mass for a ROR record that retrieval missed, learned from labelled mentions",
+                "outside": "none and other are separated only by the knockout simulation; analyses of mass outside the listed candidates should use p_none + p_other",
+                "rho": "own-id reliability per disambiguation source, estimated by EM over the masked model's probability of the trusted targets (listed as candidates, as at inference) on a hashed sample of non-held-out mentions with a trusted own id; sources under 64 mentions use the pooled value",
+                "keep": format!("each model keeps at most {KEEP} named candidates, the internal model choosing its own without OpenAlex scores or OpenAlex-only candidates; org_candidates holds the union, a candidate outside a model's set has p 0 there"),
                 "sample": SAMPLE,
-                "keep": KEEP,
                 "lambda": LAMBDA,
-                "unlabelled": "own id does not resolve to exactly one active ROR record",
+                "unlabelled": "own id does not resolve to exactly one trusted active ROR record",
             },
             "sizes": {
                 "mentions": mention_rows,
@@ -1320,6 +1714,11 @@ pub fn run(o: &Options) -> Result<()> {
                 "training_sample": sample.len(),
                 "unlabelled_sample": unlabelled.len(),
                 "held_out": held.len(),
+                "held_out_distinct": held_distinct.len(),
+                "held_out_untrusted_claims": held_untrusted.len(),
+                "reliability_pool": rho_size,
+                "reliability_sample": rho_pool.len(),
+                "mentions_with_untrusted_claim": untrusted,
                 "mean_candidates": candidates as f64 / mention_rows.max(1) as f64,
             },
             "full": model_json(0),
@@ -1327,6 +1726,13 @@ pub fn run(o: &Options) -> Result<()> {
             "metrics": {
                 "held_out_full": eval.full.json(&kinds, TOP_COUNTRIES),
                 "held_out_internal": eval.internal.json(&kinds, TOP_COUNTRIES),
+                "held_out_distinct_full": eval_distinct.full.json(&kinds, TOP_COUNTRIES),
+                "held_out_distinct_internal": eval_distinct.internal.json(&kinds, TOP_COUNTRIES),
+                "held_out_untrusted_claims": claim_stats,
+                "held_out_mid_range_forms_full": mid_json(&mentions, &eval_distinct.mid[0]),
+                "held_out_mid_range_forms_internal": mid_json(&mentions, &eval_distinct.mid[1]),
+                "held_out_mid_range_errors_full": wrong_json(&ctx, &eval_distinct.wrong[0]),
+                "held_out_mid_range_errors_internal": wrong_json(&ctx, &eval_distinct.wrong[1]),
                 "ringgold_truth_full": eval.full.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
                 "ringgold_truth_internal": eval.internal.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
                 "coverage_full": coverage.json(),
@@ -1345,7 +1751,7 @@ pub fn run(o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ror::{MULTIPLE, NameHit, Own};
+    use crate::ror::{MULTIPLE, NameHit, Own, SINGLE};
 
     fn ror_fixture() -> Ror {
         let mut r = Ror {
@@ -1360,6 +1766,7 @@ mod tests {
             types: vec![1, 1, 1, 2],
             successors: vec![vec![], vec![0, 2], vec![], vec![]],
             locations: vec![vec![7], vec![], vec![8], vec![]],
+            countries: vec![vec![crate::ror::country("US")]; 4],
             related: vec![vec![2], vec![], vec![0], vec![]],
             ..Ror::default()
         };
@@ -1401,18 +1808,66 @@ mod tests {
             r.resolve("ROR", "https://ror.org/00a"),
             r.resolve("ROR", "00c"),
         ];
-        let rows = (0..64u64)
+        let mut rows: Vec<Mention> = (0..64u64)
             .map(|k| mention(k, 0, name, if k % 2 == 0 { 1 } else { 2 }))
             .chain([mention(1000, 0, name, 0)])
             .collect();
+        let labels = mention::trust(&mut rows, &owns, r);
         Mentions {
             rows,
             strings,
             ids: Strings::new(),
             forms: vec![(name, crate::ror::country("US"))],
             owns,
+            labels,
             odd_orcids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn trust_vote_drops_targets_outside_the_stated_country() {
+        let mut r = ror_fixture();
+        r.countries[2] = vec![crate::ror::country("GB")];
+        let ms = mentions_fixture(&r);
+        let a = ms
+            .rows
+            .iter()
+            .find(|m| m.own == 1)
+            .copied()
+            .unwrap_or_default();
+        let c = ms
+            .rows
+            .iter()
+            .find(|m| m.own == 2)
+            .copied()
+            .unwrap_or_default();
+        assert_eq!(ms.label(&a), &[0]);
+        assert!(ms.trusted_claim(&a));
+        assert!(ms.label(&c).is_empty());
+        assert!(!ms.trusted_claim(&c));
+        let stats = FormStats::build(&ms);
+        let (_, shares) = stats.of(0, None);
+        assert!(shares.iter().all(|x| x.0 == 0));
+    }
+
+    #[test]
+    fn form_share_counts_each_person_once() {
+        let r = ror_fixture();
+        let mut ms = mentions_fixture(&r);
+        let name = ms.rows[0].name;
+        let a = kept(0);
+        let b = kept(a + 1);
+        ms.rows = vec![
+            mention(a, 0, name, 1),
+            mention(a, 0, name, 1),
+            mention(a, 0, name, 1),
+            mention(b, 0, name, 2),
+        ];
+        ms.labels = mention::trust(&mut ms.rows, &ms.owns, &r);
+        let stats = FormStats::build(&ms);
+        let (n, shares) = stats.of(0, None);
+        assert_eq!(n, 2.0);
+        assert_eq!(shares, vec![(0, 0.5), (2, 0.5)]);
     }
 
     #[test]
@@ -1428,15 +1883,24 @@ mod tests {
         assert_eq!(r.resolve("GRID", "grid.1").status, crate::ror::UNMAPPED);
     }
 
+    fn kept(from: u64) -> u64 {
+        (from..).find(|&k| !holdout(k)).unwrap_or(from)
+    }
+
     #[test]
     fn cross_fitting_keeps_a_mention_out_of_its_own_form_share() {
         let r = ror_fixture();
         let mut ms = mentions_fixture(&r);
-        ms.rows.truncate(1);
-        ms.rows.push(mention(4096, 0, ms.rows[0].name, 2));
+        let name = ms.rows[0].name;
+        ms.rows = vec![
+            mention(kept(0), 0, name, 1),
+            mention(kept(4096), 0, name, 2),
+            mention((0..).find(|&k| holdout(k)).unwrap_or(0), 0, name, 2),
+        ];
+        ms.labels = mention::trust(&mut ms.rows, &ms.owns, &r);
         let f0 = fold(ms.rows[0].orcid);
         let f1 = fold(ms.rows[1].orcid);
-        let stats = FormStats::build(&ms.rows, &ms.owns, 1);
+        let stats = FormStats::build(&ms);
         let (n_all, all) = stats.of(0, None);
         assert_eq!(n_all, 2.0);
         assert_eq!(all.len(), 2);
@@ -1452,7 +1916,7 @@ mod tests {
 
     fn ctx_parts(ms: &Mentions) -> (FormStats, Oa, Text, Gazetteer) {
         (
-            FormStats::build(&ms.rows, &ms.owns, ms.forms.len()),
+            FormStats::build(ms),
             Oa::empty(ms.rows.len()),
             Text::default(),
             Gazetteer::default(),
@@ -1464,11 +1928,14 @@ mod tests {
         let r = ror_fixture();
         let ms = mentions_fixture(&r);
         let (stats, oa, text, gaz) = ctx_parts(&ms);
+        let keys = vec![u32::MAX; ms.rows.len()];
         let ctx = Ctx {
             mentions: &ms,
             ror: &r,
             gaz: &gaz,
             stats: &stats,
+            city_stats: &stats,
+            city_key: &keys,
             oa: &oa,
             text: &text,
         };
@@ -1493,11 +1960,14 @@ mod tests {
         let r = ror_fixture();
         let ms = mentions_fixture(&r);
         let (stats, oa, text, gaz) = ctx_parts(&ms);
+        let keys = vec![u32::MAX; ms.rows.len()];
         let ctx = Ctx {
             mentions: &ms,
             ror: &r,
             gaz: &gaz,
             stats: &stats,
+            city_stats: &stats,
+            city_key: &keys,
             oa: &oa,
             text: &text,
         };
@@ -1506,7 +1976,7 @@ mod tests {
         w[F_NONE] = -1.0;
         let models = [0.9, 0.5].map(|rho| Model {
             weights: w.clone(),
-            rho,
+            rho: [rho; STRATA],
             shift: [0.5; GROUPS],
         });
         for i in [0usize, 1, 64] {

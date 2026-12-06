@@ -51,6 +51,7 @@ pub struct Mention {
     pub end: u16,
     pub undated: bool,
     pub own: u32,
+    pub label: u32,
 }
 
 impl Mention {
@@ -90,6 +91,7 @@ pub struct Mentions {
     pub ids: Strings,
     pub forms: Vec<(u32, u16)>,
     pub owns: Vec<Own>,
+    pub labels: Vec<Vec<u32>>,
     pub odd_orcids: Vec<String>,
 }
 
@@ -104,6 +106,67 @@ impl Mentions {
     pub fn own(&self, m: &Mention) -> &Own {
         &self.owns[m.own as usize]
     }
+
+    pub fn label(&self, m: &Mention) -> &[u32] {
+        &self.labels[m.label as usize]
+    }
+
+    pub fn trusted_claim(&self, m: &Mention) -> bool {
+        self.label(m).len() == self.own(m).targets.len()
+    }
+}
+
+pub fn trust(rows: &mut [Mention], owns: &[Own], ror: &Ror) -> Vec<Vec<u32>> {
+    let votes = rows
+        .par_iter()
+        .filter(|m| m.own != 0 && m.country != 0 && !holdout(m.orcid))
+        .fold(HashMap::new, |mut acc: HashMap<(u32, u32), [u64; 2]>, m| {
+            for &t in &owns[m.own as usize].targets {
+                let e = acc.entry((m.own, t)).or_default();
+                e[0] += 1;
+                e[1] += u64::from(ror.countries[t as usize].contains(&m.country));
+            }
+            acc
+        })
+        .reduce(HashMap::new, |mut a, b| {
+            for (k, v) in b {
+                let e = a.entry(k).or_default();
+                e[0] += v[0];
+                e[1] += v[1];
+            }
+            a
+        });
+    let trusted: Vec<Vec<u32>> = owns
+        .iter()
+        .enumerate()
+        .map(|(k, o)| {
+            o.targets
+                .iter()
+                .copied()
+                .filter(|&t| votes.get(&(k as u32, t)).is_none_or(|v| 2 * v[1] >= v[0]))
+                .collect()
+        })
+        .collect();
+    let mut labels: Vec<Vec<u32>> = vec![Vec::new()];
+    let mut index: HashMap<Vec<u32>, u32> = HashMap::new();
+    index.insert(Vec::new(), 0);
+    for m in rows.iter_mut() {
+        let set: Vec<u32> = trusted[m.own as usize]
+            .iter()
+            .copied()
+            .filter(|&t| m.country == 0 || ror.countries[t as usize].contains(&m.country))
+            .collect();
+        m.label = match index.get(&set) {
+            Some(&k) => k,
+            None => {
+                let k = labels.len() as u32;
+                index.insert(set.clone(), k);
+                labels.push(set);
+                k
+            }
+        };
+    }
+    labels
 }
 
 pub fn fold(orcid: u64) -> usize {
@@ -364,18 +427,21 @@ pub fn load(root: &Path, ror: &Ror, mut progress: impl FnMut(&str)) -> Result<Me
                     end: raw.end,
                     undated: raw.undated,
                     own,
+                    label: 0,
                 });
             }
         }
         progress(&format!("{table}: {} mentions so far", rows.len()));
     }
     owns[0].status = ABSENT;
+    let labels = trust(&mut rows, &owns, ror);
     Ok(Mentions {
         rows,
         strings,
         ids,
         forms,
         owns,
+        labels,
         odd_orcids,
     })
 }

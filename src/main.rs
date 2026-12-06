@@ -162,6 +162,7 @@ fn main() -> Result<()> {
                 evidence: config.evidence_dir(),
                 out: config.align_dir(),
                 release: config.release_year()?,
+                release_name: config.release.clone(),
                 log: config.log_path("align-org"),
             })
         }
@@ -184,6 +185,7 @@ fn main() -> Result<()> {
                 institutions: config.institutions_path(),
                 out: config.align_dir(),
                 release: config.release_year()?,
+                release_name: config.release.clone(),
                 log: config.log_path("align-place"),
             })
         }

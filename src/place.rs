@@ -1,4 +1,6 @@
-use crate::align::{Coverage, KNOCKOUT, SAMPLE, TOP_COUNTRIES, metric_keys, select, source_name};
+use crate::align::{
+    Coverage, KNOCKOUT, SAMPLE, TOP_COUNTRIES, distinct, metric_keys, select, source_name,
+};
 use crate::geo::{COLLOQUIAL, Gazetteer, HISTORIC, MAIN, PREFERRED, SHORT};
 use crate::io::{Log, write_json};
 use crate::logit::{self, Data, Fit, Groups, Sparse, softmax};
@@ -7,7 +9,7 @@ use crate::mention::{
     key_hash,
 };
 use crate::oa::{self, Oa};
-use crate::ror::{Ror, SINGLE, country_text};
+use crate::ror::{Ror, country_text};
 use crate::table::{
     Writer, f32s, flags, opt_strs, opt_u16s, opt_u32s, opt_u64s, scan, strs, text_at, texts, u8s,
     u32s, values,
@@ -95,6 +97,7 @@ pub struct Options {
     pub institutions: PathBuf,
     pub out: PathBuf,
     pub release: u16,
+    pub release_name: String,
     pub log: PathBuf,
 }
 
@@ -199,7 +202,7 @@ impl Prior {
             .flat_map_iter(|i| {
                 let m = &rows[i];
                 let mut out = Vec::new();
-                if m.city == 0 {
+                if m.city == 0 || holdout(m.orcid) {
                     return out;
                 }
                 let k = fold(m.orcid) as u8;
@@ -218,7 +221,12 @@ impl Prior {
                 out
             })
             .collect();
-        tuples.par_sort_unstable_by_key(|t| (t.0, t.1, t.2));
+        tuples.par_sort_unstable_by(|a, b| {
+            (a.0, a.1, a.2)
+                .cmp(&(b.0, b.1, b.2))
+                .then(a.3.total_cmp(&b.3))
+                .then(a.4.total_cmp(&b.4))
+        });
         let mut prior = Prior::default();
         let mut prev: Option<(u64, u32)> = None;
         for &(key, place, k, p, pi) in &tuples {
@@ -282,6 +290,8 @@ pub struct PCand {
     pub oa: f32,
     pub prior: [f32; 2],
     pub region: bool,
+    pub src: [bool; 2],
+    pub sel: [bool; 2],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,11 +328,11 @@ fn slot(cands: &mut Vec<PCand>, place: u32) -> &mut PCand {
 
 impl Ctx<'_> {
     pub fn target(&self, m: &Mention) -> Option<u32> {
-        let own = self.mentions.own(m);
-        if own.status != SINGLE || m.city == 0 {
+        let label = self.mentions.label(m);
+        if label.len() != 1 || m.city == 0 {
             return None;
         }
-        let locs = &self.ror.locations[own.targets[0] as usize];
+        let locs = &self.ror.locations[label[0] as usize];
         match locs.as_slice() {
             [g] if self.gaz.names_of(*g).binary_search(&m.city).is_ok() => {
                 self.gaz.index(*g).map(|p| p as u32)
@@ -345,6 +355,7 @@ impl Ctx<'_> {
                 let c = slot(&mut cands, p);
                 c.flags = f;
                 c.named = true;
+                c.src = [true; 2];
             }
         }
         for &(r, p, pi) in self.org.of(idx) {
@@ -358,10 +369,12 @@ impl Ctx<'_> {
                     let c = slot(&mut cands, place as u32);
                     c.agree[0] += p * share;
                     c.agree[1] += pi * share;
+                    c.src[0] |= p > 0.0;
+                    c.src[1] |= pi > 0.0;
                 }
             }
         }
-        let exclude = (!self.mentions.own(m).targets.is_empty()).then(|| fold(m.orcid));
+        let exclude = (!holdout(m.orcid)).then(|| fold(m.orcid));
         let (n, shares) = self.prior.of(m.city, m.country, exclude);
         b.prior_n = n;
         for (p, s) in shares {
@@ -379,20 +392,27 @@ impl Ctx<'_> {
                 }
             }
         }
-        if cands.len() > KEEP {
-            let gaz = self.gaz;
+        let gaz = self.gaz;
+        let pop = |c: &PCand| (1.0 + gaz.population[c.place as usize].max(0) as f32).ln() / 16.0;
+        let named = |c: &PCand| f32::from(u8::from(c.named));
+        let mut cut = false;
+        for v in 0..2 {
             let score = |c: &PCand| -> f32 {
-                f32::from(u8::from(c.named))
-                    + c.agree[0]
-                    + c.agree[1]
-                    + c.prior[0]
-                    + c.oa
-                    + (1.0 + gaz.population[c.place as usize].max(0) as f32).ln() / 16.0
+                named(c) + c.agree[v] + c.prior[v] + if v == 0 { c.oa } else { 0.0 } + pop(c)
             };
-            cands.sort_by(|a, x| score(x).total_cmp(&score(a)).then(a.place.cmp(&x.place)));
-            cands.truncate(KEEP);
-            b.truncated = true;
+            let mut order: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].src[v]).collect();
+            order.sort_by(|&a, &x| {
+                score(&cands[x])
+                    .total_cmp(&score(&cands[a]))
+                    .then(cands[a].place.cmp(&cands[x].place))
+            });
+            cut |= order.len() > KEEP;
+            for &k in order.iter().take(KEEP) {
+                cands[k].sel[v] = true;
+            }
         }
+        b.truncated = cut;
+        cands.retain(|c| c.sel[0] || c.sel[1]);
         cands.sort_by_key(|c| c.place);
         if m.region != 0 {
             for c in cands.iter_mut() {
@@ -414,7 +434,7 @@ pub fn options(b: &PBuilt, m: &Mention, gaz: &Gazetteer, internal: bool) -> Vec<
     let g = m.group();
     let mut out: Vec<Sparse> = Vec::with_capacity(b.cands.len() + 1);
     let ln_n = (1.0 + b.prior_n[v]).ln();
-    for c in &b.cands {
+    for c in b.cands.iter().filter(|c| c.sel[v]) {
         let mut x: Sparse = Vec::with_capacity(16);
         let f = |i: usize, v: f32| (i as u16, v);
         for (k, bit) in [MAIN, PREFERRED, HISTORIC, COLLOQUIAL, SHORT]
@@ -468,7 +488,12 @@ pub fn options(b: &PBuilt, m: &Mention, gaz: &Gazetteer, internal: bool) -> Vec<
 
 pub fn agreement(b: &PBuilt, internal: bool) -> Vec<f64> {
     let v = usize::from(internal);
-    let mut a: Vec<f64> = b.cands.iter().map(|c| f64::from(c.agree[v])).collect();
+    let mut a: Vec<f64> = b
+        .cands
+        .iter()
+        .filter(|c| c.sel[v])
+        .map(|c| f64::from(c.agree[v]))
+        .collect();
     let s: f64 = a.iter().sum();
     let scale = if s > 1.0 { 1.0 / s } else { 1.0 };
     for x in a.iter_mut() {
@@ -496,7 +521,7 @@ pub fn posterior(
     let opts = options(b, m, gaz, internal);
     let mut u = crate::align::utilities(&opts, &model.weights);
     if !labelled {
-        let k = b.cands.len();
+        let k = u.len() - 1;
         u[k] += model.shift[m.group()];
     }
     softmax(&mut u);
@@ -506,15 +531,23 @@ pub fn posterior(
     u
 }
 
-pub fn training_target(b: &mut PBuilt, truth: u32, knock: bool) -> usize {
+pub fn selected(b: &PBuilt, internal: bool) -> Vec<usize> {
+    let v = usize::from(internal);
+    (0..b.cands.len()).filter(|&k| b.cands[k].sel[v]).collect()
+}
+
+pub fn training_target(b: &mut PBuilt, truth: u32, knock: bool, internal: bool) -> usize {
     if knock {
         b.cands.retain(|c| c.place != truth);
-        return b.cands.len();
     }
-    b.cands
+    let listed = selected(b, internal);
+    if knock {
+        return listed.len();
+    }
+    listed
         .iter()
-        .position(|c| c.place == truth)
-        .unwrap_or(b.cands.len())
+        .position(|&k| b.cands[k].place == truth)
+        .unwrap_or(listed.len())
 }
 
 struct Trained {
@@ -541,8 +574,8 @@ fn train(ctx: &Ctx, sample: &[u32], internal: bool, log: &Log) -> Trained {
                 };
                 let knock = key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT);
                 let mut b = ctx.build(i as usize);
-                let t = training_target(&mut b, truth, knock);
-                if !knock && t == b.cands.len() {
+                let t = training_target(&mut b, truth, knock, internal);
+                if !knock && t == selected(&b, internal).len() {
                     unlisted += 1;
                 }
                 knocked += usize::from(knock);
@@ -610,7 +643,7 @@ fn reestimate_prior(ctx: &Ctx, unlabelled: &[u32], t: &mut Trained, internal: bo
             let m = &rows[i as usize];
             let b = ctx.build(i as usize);
             let post = posterior(&b, m, ctx.gaz, &model, internal, true, false);
-            (m.group(), post[b.cands.len()])
+            (m.group(), post[post.len() - 1])
         })
         .collect();
     for g in 0..GROUPS {
@@ -642,8 +675,10 @@ fn evaluate(ctx: &Ctx, models: &[Model; 2], held: &[u32]) -> Eval {
                 };
                 let keys = metric_keys(m);
                 let b = ctx.build(i as usize);
-                let pos = b.cands.iter().position(|c| c.place == truth);
                 for (v, model) in models.iter().enumerate() {
+                    let pos = selected(&b, v == 1)
+                        .iter()
+                        .position(|&k| b.cands[k].place == truth);
                     let p = posterior(&b, m, ctx.gaz, model, v == 1, true, false);
                     let p_truth = pos.map_or(0.0, |j| p[j]);
                     let (top, p_top) = p
@@ -679,9 +714,14 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
     }
     let eligible = ctx.target(m).is_some();
     let b = ctx.build(idx);
-    let k = b.cands.len();
     let full = posterior(&b, m, ctx.gaz, &models[0], false, eligible, true);
     let internal = posterior(&b, m, ctx.gaz, &models[1], true, eligible, true);
+    let mut p = [vec![0.0f32; b.cands.len()], vec![0.0f32; b.cands.len()]];
+    for (v, post) in [&full, &internal].iter().enumerate() {
+        for (j, &c) in selected(&b, v == 1).iter().enumerate() {
+            p[v][c] = post[j] as f32;
+        }
+    }
     let mut cands: Vec<_> = b
         .cands
         .iter()
@@ -689,8 +729,8 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
         .map(|(j, c)| {
             (
                 ctx.gaz.ids[c.place as usize],
-                full[j] as f32,
-                internal[j] as f32,
+                p[0][j],
+                p[1][j],
                 c.flags,
                 c.named,
                 c.agree[0],
@@ -700,7 +740,11 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
             )
         })
         .collect();
-    cands.sort_by(|a, x| x.1.total_cmp(&a.1).then(a.0.cmp(&x.0)));
+    cands.sort_by(|a, x| {
+        x.1.total_cmp(&a.1)
+            .then(x.2.total_cmp(&a.2))
+            .then(a.0.cmp(&x.0))
+    });
     let mut flags = 0u16;
     if b.names > 0 {
         flags |= E_NAMES;
@@ -721,9 +765,12 @@ fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
         flags |= E_REGION;
     }
     Some(Out {
-        top: cands.first().map(|c| (c.0, c.1)),
+        top: cands.first().filter(|c| c.1 > 0.0).map(|c| (c.0, c.1)),
         cands,
-        p_none: [full[k] as f32, internal[k] as f32],
+        p_none: [
+            full[full.len() - 1] as f32,
+            internal[internal.len() - 1] as f32,
+        ],
         flags,
         eligible,
     })
@@ -794,6 +841,7 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
     let mut c_orcid = Vec::with_capacity(total);
     let mut c_put = Vec::with_capacity(total);
     let mut c_host = Vec::with_capacity(total);
+    let mut c_table = Vec::with_capacity(total);
     let mut rank = Vec::with_capacity(total);
     let mut geo = Vec::with_capacity(total);
     let mut p = Vec::with_capacity(total);
@@ -809,6 +857,7 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
             c_orcid.push(orcids[k].as_str());
             c_put.push(puts[k]);
             c_host.push(hosts[k]);
+            c_table.push(TABLES[rows[k].table as usize]);
             rank.push(r as u8 + 1);
             geo.push(c.0);
             p.push(c.1);
@@ -825,6 +874,7 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
         strs("orcid", c_orcid),
         opt_u64s("put_code", c_put),
         opt_u16s("host_index", c_host),
+        strs("table", c_table),
         u8s("rank", rank),
         u32s("geonameid", geo),
         f32s("p", p),
@@ -956,6 +1006,11 @@ pub fn run(o: &Options) -> Result<()> {
         shift: trained[k].shift,
     });
     let eval = evaluate(&ctx, &models, &held);
+    let held_distinct = distinct(&held, |i| {
+        let m = &rows[i as usize];
+        (m.orcid, m.form, m.city)
+    });
+    let eval_distinct = evaluate(&ctx, &models, &held_distinct);
     log.line(&format!(
         "held out: full acc {:.4} ece {:.4}; internal acc {:.4} ece {:.4}",
         eval.full.all.correct as f64 / eval.full.all.n.max(1) as f64,
@@ -1015,13 +1070,14 @@ pub fn run(o: &Options) -> Result<()> {
     write_json(
         &o.out.join("place_model.json"),
         &json!({
-            "release": o.release,
+            "release": o.release_name,
+            "open_end_year": o.release,
             "scheme": {
-                "target": "own id resolves to one active ROR record with a single location whose GeoNames names include the stated city",
-                "folds": "city-string prior is cross-fitted like the form share",
-                "holdout": "same persons as the organisation model",
+                "target": "own id resolves to one trusted active ROR record with a single location whose GeoNames names include the stated city",
+                "folds": "city-string prior is cross-fitted like the form share: a non-held-out mention uses only the other folds",
+                "holdout": "same persons as the organisation model; their mentions are left out of the city-string prior",
                 "knockout": format!("1/{KNOCKOUT}"),
-                "keep": KEEP,
+                "keep": format!("each model keeps at most {KEEP} named places; the internal model draws only on GeoNames names and organisation candidates with internal probability, without OpenAlex scores; place_candidates holds the union, a place outside a model's set has p 0 there"),
                 "lambda": LAMBDA,
             },
             "sizes": {
@@ -1032,12 +1088,15 @@ pub fn run(o: &Options) -> Result<()> {
                 "training_sample": sample.len(),
                 "unlabelled_sample": unlabelled.len(),
                 "held_out": held.len(),
+                "held_out_distinct": held_distinct.len(),
             },
             "full": model_json(0),
             "internal": model_json(1),
             "metrics": {
                 "held_out_full": eval.full.json(&kinds, TOP_COUNTRIES),
                 "held_out_internal": eval.internal.json(&kinds, TOP_COUNTRIES),
+                "held_out_distinct_full": eval_distinct.full.json(&kinds, TOP_COUNTRIES),
+                "held_out_distinct_internal": eval_distinct.internal.json(&kinds, TOP_COUNTRIES),
                 "ringgold_truth_full": eval.full.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
                 "ringgold_truth_internal": eval.internal.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
                 "coverage_full": coverage.json(),
@@ -1074,12 +1133,14 @@ mod tests {
                     flags: MAIN,
                     named: true,
                     agree: [0.75, 0.5],
+                    sel: [true; 2],
                     ..PCand::default()
                 },
                 PCand {
                     place: 1,
                     named: true,
                     agree: [0.5, 0.25],
+                    sel: [true, false],
                     ..PCand::default()
                 },
             ],
@@ -1100,11 +1161,11 @@ mod tests {
         for internal in [false, true] {
             for labelled in [false, true] {
                 let p = posterior(&b, &m, &gaz, &model, internal, labelled, true);
-                assert_eq!(p.len(), 3);
+                assert_eq!(p.len(), if internal { 2 } else { 3 });
                 assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
             }
         }
-        let t = training_target(&mut b, 0, true);
+        let t = training_target(&mut b, 0, true, false);
         assert_eq!(t, 1);
         assert!(b.cands.iter().all(|c| c.place != 0));
     }

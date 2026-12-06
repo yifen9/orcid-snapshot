@@ -71,6 +71,7 @@ pub struct Ror {
     pub types: Vec<u16>,
     pub successors: Vec<Vec<u32>>,
     pub locations: Vec<Vec<u32>>,
+    pub countries: Vec<Vec<u16>>,
     pub related: Vec<Vec<u32>>,
     pub crosswalk: HashMap<(u8, String), Vec<u32>>,
     pub names: HashMap<String, Vec<(u16, NameHit)>>,
@@ -314,6 +315,7 @@ impl Ror {
             v.dedup_by(|a, b| a.0 == b.0 && a.1.ror == b.1.ror);
         }
         ror.names = names;
+        ror.countries = countries;
         Ok(ror)
     }
 

@@ -83,7 +83,7 @@ impl Data {
     fn loss_grad(&self, w: &[f64], lambda: f64) -> (f64, Vec<f64>) {
         let d = w.len();
         let n = self.len();
-        let (loss, mut grad) = (0..n.div_ceil(SLICE))
+        let parts: Vec<(f64, Vec<f64>)> = (0..n.div_ceil(SLICE))
             .into_par_iter()
             .map(|c| {
                 let mut g = vec![0.0; d];
@@ -105,16 +105,15 @@ impl Data {
                 }
                 (l, g)
             })
-            .reduce(
-                || (0.0, vec![0.0; d]),
-                |mut a, b| {
-                    a.0 += b.0;
-                    for (x, y) in a.1.iter_mut().zip(b.1) {
-                        *x += y;
-                    }
-                    a
-                },
-            );
+            .collect();
+        let mut loss = 0.0;
+        let mut grad = vec![0.0; d];
+        for (l, g) in parts {
+            loss += l;
+            for (x, y) in grad.iter_mut().zip(g) {
+                *x += y;
+            }
+        }
         let scale = 1.0 / n.max(1) as f64;
         let mut total = loss * scale;
         for (g, x) in grad.iter_mut().zip(w) {
