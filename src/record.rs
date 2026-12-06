@@ -1,4 +1,4 @@
-use crate::tables::{self, ALL, COUNTS, EXTERNAL_ID, HISTORY_SOURCE, Row, SOURCE, T, Value};
+use crate::tables::{self, ALL, COUNTS, DATE_PARTS, EXTERNAL_ID, Row, SOURCE, T, Value};
 use anyhow::{Result, bail};
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
@@ -314,7 +314,7 @@ impl Parser<'_> {
                 .all(|b| b.is_ascii_digit())
                 .then(|| s.parse::<u64>().ok())
                 .flatten()
-                .filter(|n| *n <= max)
+                .filter(|n| *n <= max && n.to_string() == s)
                 .map(Value::U)
         })
     }
@@ -325,6 +325,7 @@ impl Parser<'_> {
             (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| s.parse::<i64>().ok())
                 .flatten()
+                .filter(|n| n.to_string() == s)
                 .map(Value::I)
         })
     }
@@ -337,23 +338,38 @@ impl Parser<'_> {
         })
     }
 
-    fn source(&mut self, b: &mut Builder, node: Option<Node>, columns: &[&str; 14]) {
+    fn source(&mut self, b: &mut Builder, node: Option<Node>) {
+        let mut agents = Vec::with_capacity(4);
         for (name, offset) in [
-            ("source-orcid", 0),
-            ("source-client-id", 3),
-            ("assertion-origin-orcid", 7),
-            ("assertion-origin-client-id", 10),
+            ("source-orcid", 6),
+            ("source-client-id", 9),
+            ("assertion-origin-orcid", 12),
+            ("assertion-origin-client-id", 15),
         ] {
-            let id = node.and_then(|n| element(n, "common", name));
+            let agent = node.and_then(|n| element(n, "common", name));
+            let mut id = Value::Null;
             for (k, leaf) in ["uri", "path", "host"].into_iter().enumerate() {
-                let value = self.text(id, "common", leaf);
-                b.set(columns[offset + k], value);
+                let value = self.text(agent, "common", leaf);
+                if leaf == "path" {
+                    id = value.clone();
+                }
+                b.set(SOURCE[offset + k], value);
             }
+            agents.push(agent.map(|_| id));
+        }
+        for (offset, orcid, client) in [(0, 0, 1), (3, 2, 3)] {
+            let (kind, id) = match (&agents[client], &agents[orcid]) {
+                (Some(id), _) => ("client", id.clone()),
+                (None, Some(id)) => ("orcid", id.clone()),
+                (None, None) => continue,
+            };
+            b.set(SOURCE[offset], Value::Str(kind.to_owned()));
+            b.set(SOURCE[offset + 1], id);
         }
         let name = self.text(node, "common", "source-name");
-        b.set(columns[6], name);
+        b.set(SOURCE[2], name);
         let origin = self.text(node, "common", "assertion-origin-name");
-        b.set(columns[13], origin);
+        b.set(SOURCE[5], origin);
     }
 
     fn meta(&mut self, b: &mut Builder, node: Node) {
@@ -370,18 +386,32 @@ impl Parser<'_> {
         b.set("created", created);
         let modified = self.text(Some(node), "common", "last-modified-date");
         b.set("last_modified", modified);
-        self.source(b, element(node, "common", "source"), &SOURCE);
+        self.source(b, element(node, "common", "source"));
     }
 
-    fn date(&mut self, b: &mut Builder, node: Option<Node>, columns: [&str; 3]) {
+    fn date(&mut self, b: &mut Builder, node: Option<Node>, prefix: &str) {
         let limits = [u64::from(u16::MAX), u64::from(u8::MAX), u64::from(u8::MAX)];
-        for ((leaf, column), max) in ["year", "month", "day"]
-            .into_iter()
-            .zip(columns)
-            .zip(limits)
-        {
-            let value = self.uint(b.table, column, at(node, "common", leaf), max);
-            b.set(column, value);
+        for (part, max) in DATE_PARTS.into_iter().zip(limits) {
+            let column = format!("{prefix}_{part}");
+            let raw = self.text(node, "common", part);
+            let value = match raw.as_str() {
+                None => Value::Null,
+                Some(s) => match s
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| s.parse::<u64>().ok())
+                    .flatten()
+                    .filter(|n| *n <= max)
+                {
+                    Some(n) => Value::U(n),
+                    None => {
+                        self.unparsed(b.table, &column, s);
+                        Value::Null
+                    }
+                },
+            };
+            b.set(&column, value);
+            b.set(&format!("{column}_raw"), raw);
         }
     }
 
@@ -502,7 +532,7 @@ impl Parser<'_> {
         self.date(
             &mut b,
             element(node, "common", "publication-date"),
-            ["publication_year", "publication_month", "publication_day"],
+            "publication",
         );
         let url = self.text(Some(node), "common", "url");
         b.set("url", url);
@@ -514,16 +544,8 @@ impl Parser<'_> {
         self.titles(&mut b, element(node, "funding", "title"), false);
         let kind = self.text(Some(node), "funding", "type");
         b.set("type", kind);
-        self.date(
-            &mut b,
-            element(node, "common", "start-date"),
-            ["start_year", "start_month", "start_day"],
-        );
-        self.date(
-            &mut b,
-            element(node, "common", "end-date"),
-            ["end_year", "end_month", "end_day"],
-        );
+        self.date(&mut b, element(node, "common", "start-date"), "start");
+        self.date(&mut b, element(node, "common", "end-date"), "end");
         self.flat_organization(&mut b, element(node, "common", "organization"));
         let url = self.text(Some(node), "common", "url");
         b.set("url", url);
@@ -545,7 +567,7 @@ impl Parser<'_> {
         self.date(
             &mut b,
             element(node, "peer-review", "completion-date"),
-            ["completion_year", "completion_month", "completion_day"],
+            "completion",
         );
         self.flat_organization(
             &mut b,
@@ -573,12 +595,12 @@ impl Parser<'_> {
         self.date(
             &mut b,
             proposal.and_then(|p| element(p, "common", "start-date")),
-            ["start_year", "start_month", "start_day"],
+            "start",
         );
         self.date(
             &mut b,
             proposal.and_then(|p| element(p, "common", "end-date")),
-            ["end_year", "end_month", "end_day"],
+            "end",
         );
         let url = self.text(proposal, "common", "url");
         b.set("url", url);
@@ -594,16 +616,8 @@ impl Parser<'_> {
         b.set("department", department);
         let role = self.text(Some(node), "common", "role-title");
         b.set("role_title", role);
-        self.date(
-            &mut b,
-            element(node, "common", "start-date"),
-            ["start_year", "start_month", "start_day"],
-        );
-        self.date(
-            &mut b,
-            element(node, "common", "end-date"),
-            ["end_year", "end_month", "end_day"],
-        );
+        self.date(&mut b, element(node, "common", "start-date"), "start");
+        self.date(&mut b, element(node, "common", "end-date"), "end");
         self.flat_organization(&mut b, element(node, "common", "organization"));
         let url = self.text(Some(node), "common", "url");
         b.set("url", url);
@@ -652,11 +666,7 @@ impl Parser<'_> {
             let value = self.boolean(T::Persons, column, at(history, "history", name));
             b.set(column, value);
         }
-        self.source(
-            b,
-            history.and_then(|h| element(h, "common", "source")),
-            &HISTORY_SOURCE,
-        );
+        self.source(b, history.and_then(|h| element(h, "common", "source")));
     }
 
     fn person(&mut self, b: &mut Builder, person: Option<Node>) {

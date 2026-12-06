@@ -337,7 +337,7 @@ fn text_is_kept_whole_with_entities_decoded_and_whitespace_untouched() {
         vec![Some("  Line one & two\n  ".to_owned())]
     );
     assert_eq!(
-        strings(&parsed, T::Persons, "history_source_name"),
+        strings(&parsed, T::Persons, "source_name"),
         vec![Some("Both & Sources".to_owned())]
     );
     assert_eq!(
@@ -474,7 +474,7 @@ fn the_audit_catches_an_unknown_element_and_an_unknown_attribute() {
 }
 
 #[test]
-fn a_date_part_that_is_not_all_digits_is_null_counted_and_unmapped() {
+fn a_date_part_that_is_not_all_digits_is_null_counted_and_kept_as_raw_text() {
     let xml = rich().replacen(
         "<common:year>2019</common:year>",
         "<common:year>2O19</common:year>",
@@ -485,7 +485,79 @@ fn a_date_part_that_is_not_all_digits_is_null_counted_and_unmapped() {
         column(&parsed, T::Works, "publication_year")[0],
         &Value::Null
     );
+    assert_eq!(
+        strings(&parsed, T::Works, "publication_year_raw")[0],
+        Some("2O19".to_owned())
+    );
     assert_eq!(stats.unparsed["works.publication_year"].count, 1);
+    assert_eq!(stats.unmapped_total(), 0);
+}
+
+#[test]
+fn date_parts_keep_their_raw_text_beside_the_typed_value() {
+    let (parsed, _) = run(RICH, &rich());
+    assert_eq!(
+        strings(&parsed, T::Works, "publication_month_raw"),
+        vec![None, Some("07".to_owned())]
+    );
+    assert_eq!(
+        column(&parsed, T::Works, "publication_month"),
+        vec![&Value::Null, &Value::U(7)]
+    );
+}
+
+#[test]
+fn a_source_with_a_client_id_is_a_client_and_one_with_only_an_orcid_is_an_orcid() {
+    let (parsed, _) = run(RICH, &rich());
+    assert_eq!(
+        strings(&parsed, T::Works, "source_kind"),
+        vec![Some("client".to_owned()), Some("client".to_owned())]
+    );
+    assert_eq!(
+        strings(&parsed, T::Works, "source_id"),
+        vec![
+            Some("APP-0000000000000001".to_owned()),
+            Some("APP-0000000000000003".to_owned())
+        ]
+    );
+    let xml = rich()
+        .replace(
+            &agent("source-client-id", "client/", "APP-0000000000000001"),
+            "",
+        )
+        .replace(
+            &agent(
+                "assertion-origin-client-id",
+                "client/",
+                "APP-0000000000000002",
+            ),
+            "",
+        );
+    let (parsed, stats) = run(RICH, &xml);
+    assert_eq!(stats.unmapped_total(), 0);
+    assert_eq!(
+        strings(&parsed, T::Persons, "source_kind"),
+        vec![Some("orcid".to_owned())]
+    );
+    assert_eq!(
+        strings(&parsed, T::Persons, "source_id"),
+        vec![Some("0000-0000-0000-0009".to_owned())]
+    );
+    assert_eq!(
+        strings(&parsed, T::Persons, "assertion_origin_kind"),
+        vec![Some("orcid".to_owned())]
+    );
+    assert_eq!(
+        strings(&parsed, T::Persons, "assertion_origin_id"),
+        vec![Some("0000-0000-0000-0008".to_owned())]
+    );
+}
+
+#[test]
+fn an_integer_with_a_leading_zero_is_left_to_the_audit() {
+    let xml = rich().replacen(r#"put-code="500""#, r#"put-code="0500""#, 1);
+    let (parsed, stats) = run(RICH, &xml);
+    assert_eq!(column(&parsed, T::Works, "put_code")[0], &Value::Null);
     assert_eq!(stats.unmapped_total(), 1);
 }
 

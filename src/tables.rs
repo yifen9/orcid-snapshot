@@ -103,39 +103,28 @@ pub const ORGANIZATION: &[(&str, Kind)] = &[
     ("disambiguation_source", Kind::Utf8),
 ];
 
-pub const SOURCE: [&str; 14] = [
+pub const SOURCE: [&str; 18] = [
+    "source_kind",
+    "source_id",
+    "source_name",
+    "assertion_origin_kind",
+    "assertion_origin_id",
+    "assertion_origin_name",
     "source_orcid_uri",
     "source_orcid",
     "source_orcid_host",
     "source_client_uri",
     "source_client_id",
     "source_client_host",
-    "source_name",
     "assertion_origin_orcid_uri",
     "assertion_origin_orcid",
     "assertion_origin_orcid_host",
     "assertion_origin_client_uri",
     "assertion_origin_client_id",
     "assertion_origin_client_host",
-    "assertion_origin_name",
 ];
 
-pub const HISTORY_SOURCE: [&str; 14] = [
-    "history_source_orcid_uri",
-    "history_source_orcid",
-    "history_source_orcid_host",
-    "history_source_client_uri",
-    "history_source_client_id",
-    "history_source_client_host",
-    "history_source_name",
-    "history_assertion_origin_orcid_uri",
-    "history_assertion_origin_orcid",
-    "history_assertion_origin_orcid_host",
-    "history_assertion_origin_client_uri",
-    "history_assertion_origin_client_id",
-    "history_assertion_origin_client_host",
-    "history_assertion_origin_name",
-];
+pub const DATE_PARTS: [&str; 3] = ["year", "month", "day"];
 
 pub const COUNTS: [&str; 11] = [
     "n_works",
@@ -224,11 +213,15 @@ impl Spec {
             .text(&SOURCE)
     }
 
-    fn date(mut self, prefix: &'static str, names: [&'static str; 3]) -> Self {
+    fn date(mut self, prefix: &'static str) -> Self {
         self.dates.push(prefix);
-        self.add(names[0], Kind::U16)
-            .add(names[1], Kind::U8)
-            .add(names[2], Kind::U8)
+        let name = |suffix: String| -> &'static str { Box::leak(suffix.into_boxed_str()) };
+        let [year, month, day] = DATE_PARTS.map(|p| name(format!("{prefix}_{p}")));
+        let [year_raw, month_raw, day_raw] = DATE_PARTS.map(|p| name(format!("{prefix}_{p}_raw")));
+        self.add(year, Kind::U16)
+            .add(month, Kind::U8)
+            .add(day, Kind::U8)
+            .text(&[year_raw, month_raw, day_raw])
     }
 
     fn organization(self) -> Self {
@@ -325,7 +318,7 @@ fn build() -> Vec<Table> {
                 "last_modified_date",
             ])
             .add("claimed", Kind::Bool)
-            .text(&HISTORY_SOURCE)
+            .text(&SOURCE)
             .add("deactivation_date", Kind::Utf8)
             .add("verified_email", Kind::Bool)
             .add("verified_primary_email", Kind::Bool)
@@ -362,8 +355,8 @@ fn build() -> Vec<Table> {
             .required("group", Kind::U32)
             .meta()
             .text(&["department", "role_title"])
-            .date("start", ["start_year", "start_month", "start_day"])
-            .date("end", ["end_year", "end_month", "end_day"])
+            .date("start")
+            .date("end")
             .organization()
             .add("url", Kind::Utf8)
             .external_ids()
@@ -378,10 +371,7 @@ fn build() -> Vec<Table> {
                 "journal_title",
                 "type",
             ])
-            .date(
-                "publication",
-                ["publication_year", "publication_month", "publication_day"],
-            )
+            .date("publication")
             .add("url", Kind::Utf8)
             .external_ids()
             .build(),
@@ -392,8 +382,8 @@ fn build() -> Vec<Table> {
                 "translated_title_language",
                 "type",
             ])
-            .date("start", ["start_year", "start_month", "start_day"])
-            .date("end", ["end_year", "end_month", "end_day"])
+            .date("start")
+            .date("end")
             .organization()
             .add("url", Kind::Utf8)
             .external_ids()
@@ -406,10 +396,7 @@ fn build() -> Vec<Table> {
             .meta()
             .section("peer-review")
             .text(&["reviewer_role", "review_url", "review_type"])
-            .date(
-                "completion",
-                ["completion_year", "completion_month", "completion_day"],
-            )
+            .date("completion")
             .add("review_group_id", Kind::Utf8)
             .organization()
             .external_ids()
@@ -418,8 +405,8 @@ fn build() -> Vec<Table> {
         activity("research_resources", "research-resource")
             .text(&["title", "translated_title", "translated_title_language"])
             .add("hosts", Kind::List(ORGANIZATION))
-            .date("start", ["start_year", "start_month", "start_day"])
-            .date("end", ["end_year", "end_month", "end_day"])
+            .date("start")
+            .date("end")
             .add("url", Kind::Utf8)
             .external_ids()
             .organizations("hosts")
@@ -518,8 +505,7 @@ impl RowStats {
             }
         }
         for prefix in &table.dates {
-            let parts = ["year", "month", "day"]
-                .map(|p| table.index(&format!("{prefix}_{p}")).unwrap_or(0));
+            let parts = DATE_PARTS.map(|p| table.index(&format!("{prefix}_{p}")).unwrap_or(0));
             for row in rows {
                 let present = parts.map(|i| row.values[i] != Value::Null);
                 let precision = match present {
