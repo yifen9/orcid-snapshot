@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 pub const HIDDEN: usize = 64;
-pub const SMALL: usize = 16;
+const CONTEXT: usize = 2 * HIDDEN;
 const BATCH: usize = 1 << 10;
 const PIECE: usize = 1 << 6;
 const RATE: f32 = 1.0 / 1024.0;
@@ -11,9 +11,10 @@ const BETA1: f32 = 1.0 - 1.0 / 8.0;
 const BETA2: f32 = 1.0 - 1.0 / 1024.0;
 const EPS: f32 = 1.0 / 16_777_216.0;
 const DECAY: f32 = 1.0 / 65536.0;
-const MIN_SPREAD: f32 = 1.0 / 65536.0;
+const MIN_SPREAD: f64 = 1.0 / 65536.0;
 const BISECT: usize = 64;
 const BETA_RANGE: f64 = 64.0;
+pub const BLOCK: usize = 1 << 12;
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
@@ -34,256 +35,16 @@ fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
     }
 }
 
-fn uniform(seed: u64, k: u64) -> f32 {
+pub fn uniform(seed: u64, k: u64) -> f32 {
     (mix(seed ^ mix(k)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-#[derive(Clone, Debug)]
-pub struct Mlp {
-    pub sizes: Vec<usize>,
-    pub params: Vec<f32>,
-    pub mean: Vec<f32>,
-    pub scale: Vec<f32>,
-}
-
-#[derive(Default)]
-pub struct Scratch {
-    d: Vec<f32>,
-    dx: Vec<f32>,
-}
-
-impl Mlp {
-    pub fn new(sizes: &[usize], seed: u64) -> Self {
-        let mut params = Vec::new();
-        let mut k = 0u64;
-        for l in 0..sizes.len() - 1 {
-            let (i, o) = (sizes[l], sizes[l + 1]);
-            let last = l + 2 == sizes.len();
-            let a = (4.0 / i as f32).sqrt();
-            for _ in 0..i * o {
-                k += 1;
-                params.push(if last {
-                    0.0
-                } else {
-                    (2.0 * uniform(seed, k) - 1.0) * a
-                });
-            }
-            params.extend(std::iter::repeat_n(0.0, o));
-        }
-        Mlp {
-            sizes: sizes.to_vec(),
-            params,
-            mean: vec![0.0; sizes[0]],
-            scale: vec![1.0; sizes[0]],
-        }
-    }
-
-    pub fn inputs(&self) -> usize {
-        self.sizes[0]
-    }
-
-    pub fn outputs(&self) -> usize {
-        self.sizes[self.sizes.len() - 1]
-    }
-
-    fn width(&self) -> usize {
-        self.sizes.iter().sum()
-    }
-
-    pub fn standardise(&mut self, rows: &[f32]) {
-        let d = self.inputs();
-        let n = rows.len() / d.max(1);
-        if n == 0 {
-            return;
-        }
-        let mut mean = vec![0.0f64; d];
-        let mut sq = vec![0.0f64; d];
-        for r in rows.chunks_exact(d) {
-            for (k, &v) in r.iter().enumerate() {
-                mean[k] += f64::from(v);
-                sq[k] += f64::from(v) * f64::from(v);
-            }
-        }
-        for k in 0..d {
-            let m = mean[k] / n as f64;
-            let var = (sq[k] / n as f64 - m * m).max(0.0);
-            let s = var.sqrt() as f32;
-            self.mean[k] = m as f32;
-            self.scale[k] = if s > MIN_SPREAD { 1.0 / s } else { 1.0 };
-            if s <= MIN_SPREAD {
-                self.mean[k] = 0.0;
-            }
-        }
-    }
-
-    pub fn forward(&self, x: &[f32], acts: &mut Vec<f32>) {
-        acts.clear();
-        acts.resize(self.width(), 0.0);
-        for (k, v) in x.iter().enumerate() {
-            acts[k] = (v - self.mean[k]) * self.scale[k];
-        }
-        let layers = self.sizes.len() - 1;
-        let mut p = 0;
-        let mut a = 0;
-        for l in 0..layers {
-            let (i, o) = (self.sizes[l], self.sizes[l + 1]);
-            let (prev, next) = acts.split_at_mut(a + i);
-            let input = &prev[a..];
-            let w = &self.params[p..p + i * o];
-            let b = &self.params[p + i * o..p + i * o + o];
-            for (r, out) in next[..o].iter_mut().enumerate() {
-                let s = dot(&w[r * i..(r + 1) * i], input) + b[r];
-                *out = if l + 1 < layers { s.max(0.0) } else { s };
-            }
-            p += i * o + o;
-            a += i;
-        }
-    }
-
-    pub fn output<'a>(&self, acts: &'a [f32]) -> &'a [f32] {
-        &acts[acts.len() - self.outputs()..]
-    }
-
-    fn backward(&self, acts: &[f32], dout: &[f32], grad: &mut [f32], s: &mut Scratch) {
-        let layers = self.sizes.len() - 1;
-        let mut p_off = Vec::with_capacity(layers);
-        let mut a_off = Vec::with_capacity(layers);
-        let (mut p, mut a) = (0, 0);
-        for l in 0..layers {
-            p_off.push(p);
-            a_off.push(a);
-            p += self.sizes[l] * self.sizes[l + 1] + self.sizes[l + 1];
-            a += self.sizes[l];
-        }
-        s.d.clear();
-        s.d.extend_from_slice(dout);
-        for l in (0..layers).rev() {
-            let (i, o) = (self.sizes[l], self.sizes[l + 1]);
-            let input = &acts[a_off[l]..a_off[l] + i];
-            let base = p_off[l];
-            for r in 0..o {
-                let dr = s.d[r];
-                if dr == 0.0 {
-                    continue;
-                }
-                grad[base + i * o + r] += dr;
-                axpy(&mut grad[base + r * i..base + (r + 1) * i], dr, input);
-            }
-            if l > 0 {
-                s.dx.clear();
-                s.dx.resize(i, 0.0);
-                for r in 0..o {
-                    let dr = s.d[r];
-                    if dr != 0.0 {
-                        axpy(
-                            &mut s.dx,
-                            dr,
-                            &self.params[base + r * i..base + (r + 1) * i],
-                        );
-                    }
-                }
-                for (g, &x) in s.dx.iter_mut().zip(input) {
-                    if x <= 0.0 {
-                        *g = 0.0;
-                    }
-                }
-                std::mem::swap(&mut s.d, &mut s.dx);
-            }
-        }
-    }
-
-    pub fn json(&self) -> Value {
-        json!({
-            "sizes": self.sizes,
-            "activation": "relu",
-            "input_mean": self.mean,
-            "input_scale": self.scale,
-            "params": self.params,
-        })
-    }
-}
-
-#[derive(Clone)]
-pub struct Set {
-    pub dc: usize,
-    pub dm: usize,
-    pub cand: Vec<f32>,
-    pub ment: Vec<f32>,
-    pub start: Vec<u64>,
-    pub target: Vec<f32>,
-    pub weight: Vec<f32>,
-}
-
-impl Set {
-    pub fn new(dc: usize, dm: usize) -> Self {
-        Set {
-            dc,
-            dm,
-            cand: Vec::new(),
-            ment: Vec::new(),
-            start: vec![0],
-            target: Vec::new(),
-            weight: Vec::new(),
-        }
-    }
-
-    pub fn push(&mut self, cand: &[f32], ment: &[f32], target: &[f32], weight: f32) {
-        self.cand.extend_from_slice(cand);
-        self.ment.extend_from_slice(ment);
-        self.start.push((self.cand.len() / self.dc) as u64);
-        self.target.extend_from_slice(target);
-        self.weight.push(weight);
-    }
-
-    pub fn append(&mut self, other: Set) {
-        let base = (self.cand.len() / self.dc) as u64;
-        self.cand.extend(other.cand);
-        self.ment.extend(other.ment);
-        self.start.extend(other.start[1..].iter().map(|x| x + base));
-        self.target.extend(other.target);
-        self.weight.extend(other.weight);
-    }
-
-    pub fn len(&self) -> usize {
-        self.weight.len()
-    }
-
-    pub fn options(&self) -> usize {
-        self.cand.len() / self.dc + 2 * self.len()
-    }
-
-    pub fn rows(&self, s: usize) -> (&[f32], &[f32]) {
-        let a = self.start[s] as usize * self.dc;
-        let b = self.start[s + 1] as usize * self.dc;
-        (&self.cand[a..b], &self.ment[s * self.dm..(s + 1) * self.dm])
-    }
-
-    pub fn target(&self, s: usize) -> &[f32] {
-        let a = self.start[s] as usize + 2 * s;
-        let b = self.start[s + 1] as usize + 2 * (s + 1);
-        &self.target[a..b]
-    }
-}
-
-pub fn one_hot(options: usize, t: usize) -> Vec<f32> {
-    let mut q = vec![0.0; options];
-    q[t] = 1.0;
-    q
-}
-
-#[derive(Clone)]
-pub struct Scorer {
-    pub cand: Mlp,
-    pub ment: Mlp,
-    pub temperature: f64,
-}
-
-#[derive(Default)]
-pub struct Work {
-    acts: Vec<f32>,
-    cache: Vec<f32>,
-    scratch: Scratch,
-    dc: Vec<f32>,
+pub fn ordered_sum(values: &[f64]) -> f64 {
+    let parts: Vec<f64> = values
+        .par_chunks(BLOCK)
+        .map(|c| c.iter().sum::<f64>())
+        .collect();
+    parts.iter().sum()
 }
 
 pub fn softmax(u: &mut [f64]) {
@@ -298,59 +59,425 @@ pub fn softmax(u: &mut [f64]) {
     }
 }
 
-impl Scorer {
-    pub fn new(dc: usize, dm: usize, seed: u64) -> Self {
-        Scorer {
-            cand: Mlp::new(&[dc, HIDDEN, HIDDEN, 1], seed),
-            ment: Mlp::new(&[dm, SMALL, SMALL, 2], mix(seed)),
+pub trait Layout: Sync {
+    type Head: Copy + Send + Sync;
+    type Row: Copy + Send + Sync;
+    fn expand(&self, head: &Self::Head, row: &Self::Row, out: &mut [f32]);
+}
+
+pub struct Set<H, R> {
+    pub heads: Vec<H>,
+    pub rows: Vec<R>,
+    pub start: Vec<u64>,
+    pub target: Vec<f32>,
+    pub weight: Vec<f32>,
+}
+
+impl<H: Copy, R: Copy> Set<H, R> {
+    pub fn new() -> Self {
+        Set {
+            heads: Vec::new(),
+            rows: Vec::new(),
+            start: vec![0],
+            target: Vec::new(),
+            weight: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, head: H, rows: &[R], target: &[f32], weight: f32) {
+        self.heads.push(head);
+        self.rows.extend_from_slice(rows);
+        self.target.extend_from_slice(target);
+        self.start.push(self.rows.len() as u64);
+        self.weight.push(weight);
+    }
+
+    pub fn append(&mut self, other: Set<H, R>) {
+        let base = self.rows.len() as u64;
+        self.heads.extend(other.heads);
+        self.rows.extend(other.rows);
+        self.target.extend(other.target);
+        self.start.extend(other.start[1..].iter().map(|x| x + base));
+        self.weight.extend(other.weight);
+    }
+
+    pub fn len(&self) -> usize {
+        self.weight.len()
+    }
+
+    pub fn options(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn range(&self, s: usize) -> std::ops::Range<usize> {
+        self.start[s] as usize..self.start[s + 1] as usize
+    }
+}
+
+impl<H: Copy, R: Copy> Default for Set<H, R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Net {
+    pub d: usize,
+    pub mean: Vec<f32>,
+    pub scale: Vec<f32>,
+    pub fixed: Vec<bool>,
+    pub params: Vec<f32>,
+    pub temperature: f64,
+}
+
+struct Offsets {
+    w1: usize,
+    b1: usize,
+    w2: usize,
+    b2: usize,
+    wa: usize,
+    wc: usize,
+    bh: usize,
+    v: usize,
+    bo: usize,
+    total: usize,
+}
+
+#[derive(Default)]
+pub struct Work {
+    x: Vec<f32>,
+    a1: Vec<f32>,
+    phi: Vec<f32>,
+    h: Vec<f32>,
+    ctx: Vec<f32>,
+    arg: Vec<usize>,
+    cc: Vec<f32>,
+    g: Vec<f32>,
+    gsum: Vec<f32>,
+    dphi: Vec<f32>,
+    dctx: Vec<f32>,
+    dz: Vec<f32>,
+    da: Vec<f32>,
+}
+
+impl Net {
+    fn offsets(d: usize) -> Offsets {
+        let w1 = 0;
+        let b1 = w1 + HIDDEN * d;
+        let w2 = b1 + HIDDEN;
+        let b2 = w2 + HIDDEN * HIDDEN;
+        let wa = b2 + HIDDEN;
+        let wc = wa + HIDDEN * HIDDEN;
+        let bh = wc + HIDDEN * CONTEXT;
+        let v = bh + HIDDEN;
+        let bo = v + HIDDEN;
+        Offsets {
+            w1,
+            b1,
+            w2,
+            b2,
+            wa,
+            wc,
+            bh,
+            v,
+            bo,
+            total: bo + 1,
+        }
+    }
+
+    pub fn new(d: usize, seed: u64) -> Self {
+        let o = Self::offsets(d);
+        let mut params = vec![0.0f32; o.total];
+        let mut k = 0u64;
+        let mut fill = |params: &mut [f32], start: usize, count: usize, fan_in: usize| {
+            let a = (4.0 / fan_in.max(1) as f32).sqrt();
+            for p in &mut params[start..start + count] {
+                k += 1;
+                *p = (2.0 * uniform(seed, k) - 1.0) * a;
+            }
+        };
+        fill(&mut params, o.w1, HIDDEN * d, d);
+        fill(&mut params, o.w2, HIDDEN * HIDDEN, HIDDEN);
+        fill(&mut params, o.wa, HIDDEN * HIDDEN, HIDDEN + CONTEXT);
+        fill(&mut params, o.wc, HIDDEN * CONTEXT, HIDDEN + CONTEXT);
+        Net {
+            d,
+            mean: vec![0.0; d],
+            scale: vec![1.0; d],
+            fixed: vec![false; d],
+            params,
             temperature: 1.0,
         }
     }
 
-    pub fn standardise(&mut self, set: &Set) {
-        self.cand.standardise(&set.cand);
-        self.ment.standardise(&set.ment);
-    }
-
-    pub fn scores(&self, cand: &[f32], ment: &[f32], w: &mut Work) -> Vec<f64> {
-        let dc = self.cand.inputs();
-        let mut out = Vec::with_capacity(cand.len() / dc + 2);
-        for row in cand.chunks_exact(dc) {
-            self.cand.forward(row, &mut w.acts);
-            out.push(f64::from(self.cand.output(&w.acts)[0]));
+    pub fn standardise<L: Layout>(&mut self, layout: &L, set: &Set<L::Head, L::Row>) {
+        let d = self.d;
+        let parts: Vec<(Vec<f64>, Vec<f64>, u64)> = (0..set.len())
+            .collect::<Vec<usize>>()
+            .par_chunks(BLOCK)
+            .map(|chunk| {
+                let mut sum = vec![0.0f64; d];
+                let mut sq = vec![0.0f64; d];
+                let mut x = vec![0.0f32; d];
+                let mut n = 0u64;
+                for &s in chunk {
+                    for r in set.range(s) {
+                        layout.expand(&set.heads[s], &set.rows[r], &mut x);
+                        for k in 0..d {
+                            let v = f64::from(x[k]);
+                            sum[k] += v;
+                            sq[k] += v * v;
+                        }
+                        n += 1;
+                    }
+                }
+                (sum, sq, n)
+            })
+            .collect();
+        let mut sum = vec![0.0f64; d];
+        let mut sq = vec![0.0f64; d];
+        let mut n = 0u64;
+        for (a, b, c) in parts {
+            for k in 0..d {
+                sum[k] += a[k];
+                sq[k] += b[k];
+            }
+            n += c;
         }
-        self.ment.forward(ment, &mut w.acts);
-        let o = self.ment.output(&w.acts);
-        out.push(f64::from(o[0]));
-        out.push(f64::from(o[1]));
-        out
+        if n == 0 {
+            return;
+        }
+        for k in 0..d {
+            if self.fixed[k] {
+                continue;
+            }
+            let m = sum[k] / n as f64;
+            let var = (sq[k] / n as f64 - m * m).max(0.0);
+            let s = var.sqrt();
+            if s > MIN_SPREAD {
+                self.mean[k] = m as f32;
+                self.scale[k] = (1.0 / s) as f32;
+                self.fixed[k] = true;
+            } else {
+                self.mean[k] = 0.0;
+                self.scale[k] = 0.0;
+            }
+        }
     }
 
-    fn sample_grad(
+    fn forward(&self, k: usize, w: &mut Work) -> Vec<f64> {
+        let d = self.d;
+        let o = Self::offsets(d);
+        let p = &self.params;
+        for r in 0..k {
+            let x = &mut w.x[r * d..(r + 1) * d];
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = (*v - self.mean[j]) * self.scale[j];
+            }
+        }
+        w.a1.clear();
+        w.a1.resize(k * HIDDEN, 0.0);
+        w.phi.clear();
+        w.phi.resize(k * HIDDEN, 0.0);
+        w.h.clear();
+        w.h.resize(k * HIDDEN, 0.0);
+        for r in 0..k {
+            let x = &w.x[r * d..(r + 1) * d];
+            let a1 = &mut w.a1[r * HIDDEN..(r + 1) * HIDDEN];
+            for (q, out) in a1.iter_mut().enumerate() {
+                let s = dot(&p[o.w1 + q * d..o.w1 + (q + 1) * d], x) + p[o.b1 + q];
+                *out = s.max(0.0);
+            }
+            let a1 = &w.a1[r * HIDDEN..(r + 1) * HIDDEN];
+            let phi = &mut w.phi[r * HIDDEN..(r + 1) * HIDDEN];
+            for (q, out) in phi.iter_mut().enumerate() {
+                let s = dot(&p[o.w2 + q * HIDDEN..o.w2 + (q + 1) * HIDDEN], a1) + p[o.b2 + q];
+                *out = s.max(0.0);
+            }
+        }
+        w.ctx.clear();
+        w.ctx.resize(CONTEXT, 0.0);
+        w.arg.clear();
+        w.arg.resize(HIDDEN, 0);
+        let inv = 1.0 / k.max(1) as f32;
+        for q in 0..HIDDEN {
+            let mut sum = 0.0f32;
+            let mut best = f32::NEG_INFINITY;
+            let mut at = 0;
+            for r in 0..k {
+                let v = w.phi[r * HIDDEN + q];
+                sum += v;
+                if v > best {
+                    best = v;
+                    at = r;
+                }
+            }
+            w.ctx[q] = sum * inv;
+            w.ctx[HIDDEN + q] = if k > 0 { best } else { 0.0 };
+            w.arg[q] = at;
+        }
+        w.cc.clear();
+        w.cc.resize(HIDDEN, 0.0);
+        for q in 0..HIDDEN {
+            w.cc[q] = dot(&p[o.wc + q * CONTEXT..o.wc + (q + 1) * CONTEXT], &w.ctx) + p[o.bh + q];
+        }
+        let mut u = Vec::with_capacity(k);
+        for r in 0..k {
+            let phi = &w.phi[r * HIDDEN..(r + 1) * HIDDEN];
+            let h = &mut w.h[r * HIDDEN..(r + 1) * HIDDEN];
+            for (q, out) in h.iter_mut().enumerate() {
+                let s = dot(&p[o.wa + q * HIDDEN..o.wa + (q + 1) * HIDDEN], phi) + w.cc[q];
+                *out = s.max(0.0);
+            }
+            let h = &w.h[r * HIDDEN..(r + 1) * HIDDEN];
+            u.push(f64::from(dot(&p[o.v..o.v + HIDDEN], h) + p[o.bo]));
+        }
+        u
+    }
+
+    pub fn scores<L: Layout>(
         &self,
-        set: &Set,
+        layout: &L,
+        head: &L::Head,
+        rows: &[L::Row],
+        w: &mut Work,
+    ) -> Vec<f64> {
+        let d = self.d;
+        w.x.clear();
+        w.x.resize(rows.len() * d, 0.0);
+        for (r, row) in rows.iter().enumerate() {
+            layout.expand(head, row, &mut w.x[r * d..(r + 1) * d]);
+        }
+        self.forward(rows.len(), w)
+    }
+
+    fn backward(&self, k: usize, du: &[f32], grad: &mut [f32], w: &mut Work) {
+        let d = self.d;
+        let o = Self::offsets(d);
+        let p = &self.params;
+        w.g.clear();
+        w.g.resize(k * HIDDEN, 0.0);
+        w.gsum.clear();
+        w.gsum.resize(HIDDEN, 0.0);
+        for (r, &dr) in du.iter().enumerate().take(k) {
+            if dr == 0.0 {
+                continue;
+            }
+            let h = &w.h[r * HIDDEN..(r + 1) * HIDDEN];
+            axpy(&mut grad[o.v..o.v + HIDDEN], dr, h);
+            grad[o.bo] += dr;
+            let g = &mut w.g[r * HIDDEN..(r + 1) * HIDDEN];
+            for ((gq, &hq), &vq) in g.iter_mut().zip(h).zip(&p[o.v..o.v + HIDDEN]) {
+                if hq > 0.0 {
+                    *gq = dr * vq;
+                }
+            }
+            for (s, &gq) in w.gsum.iter_mut().zip(g.iter()) {
+                *s += gq;
+            }
+        }
+        for q in 0..HIDDEN {
+            let gq = w.gsum[q];
+            if gq != 0.0 {
+                grad[o.bh + q] += gq;
+                axpy(
+                    &mut grad[o.wc + q * CONTEXT..o.wc + (q + 1) * CONTEXT],
+                    gq,
+                    &w.ctx,
+                );
+            }
+        }
+        w.dctx.clear();
+        w.dctx.resize(CONTEXT, 0.0);
+        for q in 0..HIDDEN {
+            let gq = w.gsum[q];
+            if gq != 0.0 {
+                axpy(
+                    &mut w.dctx,
+                    gq,
+                    &p[o.wc + q * CONTEXT..o.wc + (q + 1) * CONTEXT],
+                );
+            }
+        }
+        let inv = 1.0 / k.max(1) as f32;
+        w.dphi.clear();
+        w.dphi.resize(k * HIDDEN, 0.0);
+        for r in 0..k {
+            let g = &w.g[r * HIDDEN..(r + 1) * HIDDEN];
+            let phi = &w.phi[r * HIDDEN..(r + 1) * HIDDEN];
+            let dphi = &mut w.dphi[r * HIDDEN..(r + 1) * HIDDEN];
+            for (q, &gq) in g.iter().enumerate() {
+                if gq != 0.0 {
+                    axpy(
+                        &mut grad[o.wa + q * HIDDEN..o.wa + (q + 1) * HIDDEN],
+                        gq,
+                        phi,
+                    );
+                    axpy(dphi, gq, &p[o.wa + q * HIDDEN..o.wa + (q + 1) * HIDDEN]);
+                }
+            }
+            for (x, &c) in dphi.iter_mut().zip(&w.dctx[..HIDDEN]) {
+                *x += c * inv;
+            }
+        }
+        for q in 0..HIDDEN {
+            if k > 0 {
+                w.dphi[w.arg[q] * HIDDEN + q] += w.dctx[HIDDEN + q];
+            }
+        }
+        for r in 0..k {
+            w.dz.clear();
+            w.dz.resize(HIDDEN, 0.0);
+            let phi = &w.phi[r * HIDDEN..(r + 1) * HIDDEN];
+            let dphi = &w.dphi[r * HIDDEN..(r + 1) * HIDDEN];
+            for ((z, &f), &d) in w.dz.iter_mut().zip(phi).zip(dphi) {
+                if f > 0.0 {
+                    *z = d;
+                }
+            }
+            let a1 = &w.a1[r * HIDDEN..(r + 1) * HIDDEN];
+            w.da.clear();
+            w.da.resize(HIDDEN, 0.0);
+            for q in 0..HIDDEN {
+                let dq = w.dz[q];
+                if dq != 0.0 {
+                    grad[o.b2 + q] += dq;
+                    axpy(
+                        &mut grad[o.w2 + q * HIDDEN..o.w2 + (q + 1) * HIDDEN],
+                        dq,
+                        a1,
+                    );
+                    axpy(
+                        &mut w.da,
+                        dq,
+                        &p[o.w2 + q * HIDDEN..o.w2 + (q + 1) * HIDDEN],
+                    );
+                }
+            }
+            let x = &w.x[r * d..(r + 1) * d];
+            for q in 0..HIDDEN {
+                if a1[q] > 0.0 && w.da[q] != 0.0 {
+                    let dq = w.da[q];
+                    grad[o.b1 + q] += dq;
+                    axpy(&mut grad[o.w1 + q * d..o.w1 + (q + 1) * d], dq, x);
+                }
+            }
+        }
+    }
+
+    fn sample_grad<L: Layout>(
+        &self,
+        layout: &L,
+        set: &Set<L::Head, L::Row>,
         s: usize,
-        gc: &mut [f32],
-        gm: &mut [f32],
+        grad: &mut [f32],
         w: &mut Work,
     ) -> f64 {
-        let (cand, ment) = set.rows(s);
-        let dc = set.dc;
-        let k = cand.len() / dc;
-        let width = self.cand.width();
-        w.cache.clear();
-        let mut u = Vec::with_capacity(k + 2);
-        for row in cand.chunks_exact(dc) {
-            self.cand.forward(row, &mut w.acts);
-            u.push(f64::from(self.cand.output(&w.acts)[0]));
-            w.cache.extend_from_slice(&w.acts);
-        }
-        self.ment.forward(ment, &mut w.acts);
-        let o = self.ment.output(&w.acts);
-        u.push(f64::from(o[0]));
-        u.push(f64::from(o[1]));
+        let range = set.range(s);
+        let rows = &set.rows[range.clone()];
+        let q = &set.target[range];
+        let mut u = self.scores(layout, &set.heads[s], rows, w);
         softmax(&mut u);
-        let q = set.target(s);
         let weight = f64::from(set.weight[s]);
         let loss = -weight
             * u.iter()
@@ -358,79 +485,64 @@ impl Scorer {
                 .filter(|x| *x.1 > 0.0)
                 .map(|(p, &q)| f64::from(q) * p.max(f64::MIN_POSITIVE).ln())
                 .sum::<f64>();
-        for (j, &pj) in u.iter().enumerate().take(k) {
-            let d = (weight * (pj - f64::from(q[j]))) as f32;
-            if d != 0.0 {
-                w.dc.clear();
-                w.dc.push(d);
-                let acts = &w.cache[j * width..(j + 1) * width];
-                self.cand.backward(acts, &w.dc, gc, &mut w.scratch);
-            }
+        if weight == 0.0 {
+            return 0.0;
         }
-        let dn = [
-            (weight * (u[k] - f64::from(q[k]))) as f32,
-            (weight * (u[k + 1] - f64::from(q[k + 1]))) as f32,
-        ];
-        self.ment.backward(&w.acts, &dn, gm, &mut w.scratch);
+        let du: Vec<f32> = u
+            .iter()
+            .zip(q)
+            .map(|(p, &q)| (weight * (p - f64::from(q))) as f32)
+            .collect();
+        self.backward(rows.len(), &du, grad, w);
         loss
     }
 
-    pub fn loss_grad(&self, set: &Set, samples: &[u32]) -> (f64, Vec<f32>, Vec<f32>) {
-        let nc = self.cand.params.len();
-        let nm = self.ment.params.len();
-        let parts: Vec<(f64, Vec<f32>, Vec<f32>)> = samples
+    pub fn loss_grad<L: Layout>(
+        &self,
+        layout: &L,
+        set: &Set<L::Head, L::Row>,
+        samples: &[u32],
+    ) -> (f64, Vec<f32>) {
+        let n = self.params.len();
+        let parts: Vec<(f64, Vec<f32>)> = samples
             .par_chunks(PIECE)
             .map(|piece| {
-                let mut gc = vec![0.0f32; nc];
-                let mut gm = vec![0.0f32; nm];
+                let mut g = vec![0.0f32; n];
                 let mut w = Work::default();
                 let mut l = 0.0;
                 for &s in piece {
-                    l += self.sample_grad(set, s as usize, &mut gc, &mut gm, &mut w);
+                    l += self.sample_grad(layout, set, s as usize, &mut g, &mut w);
                 }
-                (l, gc, gm)
+                (l, g)
             })
             .collect();
         let mut loss = 0.0;
-        let mut gc = vec![0.0f32; nc];
-        let mut gm = vec![0.0f32; nm];
-        for (l, a, b) in parts {
+        let mut g = vec![0.0f32; n];
+        for (l, a) in parts {
             loss += l;
-            axpy(&mut gc, 1.0, &a);
-            axpy(&mut gm, 1.0, &b);
+            axpy(&mut g, 1.0, &a);
         }
         let scale = 1.0 / samples.len().max(1) as f32;
-        for g in gc.iter_mut().chain(gm.iter_mut()) {
-            *g *= scale;
+        for x in g.iter_mut() {
+            *x *= scale;
         }
-        (loss * f64::from(scale), gc, gm)
+        (loss * f64::from(scale), g)
     }
 
     #[cfg(test)]
-    pub fn loss(&self, set: &Set) -> f64 {
+    pub fn loss<L: Layout>(&self, layout: &L, set: &Set<L::Head, L::Row>) -> f64 {
         let all: Vec<u32> = (0..set.len() as u32).collect();
-        let nc = self.cand.params.len();
-        let nm = self.ment.params.len();
-        let parts: Vec<f64> = all
-            .par_chunks(PIECE)
-            .map(|piece| {
-                let mut gc = vec![0.0f32; nc];
-                let mut gm = vec![0.0f32; nm];
-                let mut w = Work::default();
-                piece
-                    .iter()
-                    .map(|&s| self.sample_grad(set, s as usize, &mut gc, &mut gm, &mut w))
-                    .sum()
-            })
-            .collect();
-        parts.iter().sum::<f64>() / set.len().max(1) as f64
+        self.loss_grad(layout, set, &all).0
     }
 
-    pub fn fit(&mut self, set: &Set, epochs: usize, seed: u64) -> Vec<f64> {
-        let mut adam = [
-            Adam::new(self.cand.params.len()),
-            Adam::new(self.ment.params.len()),
-        ];
+    pub fn fit<L: Layout>(
+        &mut self,
+        layout: &L,
+        set: &Set<L::Head, L::Row>,
+        epochs: usize,
+        seed: u64,
+    ) -> Vec<f64> {
+        let mut adam = Adam::new(self.params.len());
         let mut losses = Vec::with_capacity(epochs);
         for epoch in 0..epochs {
             let mut order: Vec<u32> = (0..set.len() as u32).collect();
@@ -438,20 +550,26 @@ impl Scorer {
             order.par_sort_by_key(|&i| (mix(key ^ u64::from(i)), i));
             let mut total = 0.0;
             for batch in order.chunks(BATCH) {
-                let (l, gc, gm) = self.loss_grad(set, batch);
+                let (l, g) = self.loss_grad(layout, set, batch);
                 total += l * batch.len() as f64;
-                adam[0].step(&mut self.cand.params, gc);
-                adam[1].step(&mut self.ment.params, gm);
+                adam.step(&mut self.params, g);
             }
             losses.push(total / set.len().max(1) as f64);
         }
         losses
     }
 
-    pub fn json(&self) -> Value {
+    pub fn json(&self, inputs: &[String]) -> Value {
         json!({
-            "candidate_net": self.cand.json(),
-            "mention_net": self.ment.json(),
+            "inputs": inputs,
+            "encoder": [self.d, HIDDEN, HIDDEN],
+            "pooling": ["mean", "max"],
+            "head": [HIDDEN + CONTEXT, HIDDEN, 1],
+            "activation": "relu",
+            "input_mean": self.mean,
+            "input_scale": self.scale,
+            "input_standardised": self.fixed,
+            "params": self.params,
             "temperature": self.temperature,
         })
     }
@@ -492,22 +610,22 @@ impl Adam {
 
 pub struct Scored {
     pub u: Vec<f64>,
-    pub target: usize,
+    pub q: Vec<f32>,
     pub weight: f64,
 }
 
 fn slope(items: &[Scored], beta: f64) -> f64 {
-    items
+    let v: Vec<f64> = items
         .par_iter()
         .map(|it| {
             let mut p: Vec<f64> = it.u.iter().map(|x| x * beta).collect();
             softmax(&mut p);
             let mean: f64 = p.iter().zip(&it.u).map(|(a, b)| a * b).sum();
-            it.weight * (mean - it.u[it.target])
+            let aim: f64 = it.q.iter().zip(&it.u).map(|(a, b)| f64::from(*a) * b).sum();
+            it.weight * (mean - aim)
         })
-        .collect::<Vec<f64>>()
-        .iter()
-        .sum()
+        .collect();
+    ordered_sum(&v)
 }
 
 pub fn temperature(items: &[Scored]) -> f64 {
@@ -533,94 +651,123 @@ pub fn temperature(items: &[Scored]) -> f64 {
 }
 
 pub fn nll(items: &[Scored], t: f64) -> f64 {
-    let (l, w) = items
-        .iter()
+    let v: Vec<(f64, f64)> = items
+        .par_iter()
         .map(|it| {
             let mut p: Vec<f64> = it.u.iter().map(|x| x / t).collect();
             softmax(&mut p);
-            (
-                -it.weight * p[it.target].max(f64::MIN_POSITIVE).ln(),
-                it.weight,
-            )
+            let l: f64 = p
+                .iter()
+                .zip(&it.q)
+                .filter(|x| *x.1 > 0.0)
+                .map(|(p, &q)| -f64::from(q) * p.max(f64::MIN_POSITIVE).ln())
+                .sum();
+            (it.weight * l, it.weight)
         })
-        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-    l / w.max(f64::MIN_POSITIVE)
+        .collect();
+    let l: Vec<f64> = v.iter().map(|x| x.0).collect();
+    let w: Vec<f64> = v.iter().map(|x| x.1).collect();
+    ordered_sum(&l) / ordered_sum(&w).max(f64::MIN_POSITIVE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn toy(seed: u64) -> Set {
-        let mut s = Set::new(3, 2);
+    struct Dense;
+
+    impl Layout for Dense {
+        type Head = f32;
+        type Row = [f32; 4];
+        fn expand(&self, head: &f32, row: &[f32; 4], out: &mut [f32]) {
+            out[..3].copy_from_slice(&row[..3]);
+            out[3] = *head;
+        }
+    }
+
+    fn toy(seed: u64) -> Set<f32, [f32; 4]> {
+        let mut s = Set::new();
         for n in 0..16u64 {
-            let k = (n % 4) as usize;
-            let mut rows = Vec::new();
-            for j in 0..k {
-                rows.extend([
-                    uniform(seed, n * 64 + j as u64) * 2.0 - 1.0,
-                    uniform(seed ^ 1, n * 64 + j as u64),
-                    if j == 0 { 1.0 } else { 0.0 },
-                ]);
-            }
-            let ment = [k as f32, uniform(seed ^ 2, n)];
-            let mut q: Vec<f32> = (0..k + 2)
+            let k = 1 + (n % 4) as usize;
+            let rows: Vec<[f32; 4]> = (0..k)
+                .map(|j| {
+                    [
+                        uniform(seed, n * 64 + j as u64) * 2.0 - 1.0,
+                        uniform(seed ^ 1, n * 64 + j as u64),
+                        if j == 0 { 1.0 } else { 0.0 },
+                        0.0,
+                    ]
+                })
+                .collect();
+            let mut q: Vec<f32> = (0..k)
                 .map(|j| uniform(seed ^ 4, n * 64 + j as u64))
                 .collect();
             let z: f32 = q.iter().sum();
             for x in q.iter_mut() {
                 *x /= z;
             }
-            s.push(&rows, &ment, &q, 0.5 + uniform(seed ^ 3, n));
+            s.push(uniform(seed ^ 2, n), &rows, &q, 0.5 + uniform(seed ^ 3, n));
         }
         s
     }
 
     #[test]
-    fn listwise_softmax_gradients_with_soft_targets_match_finite_differences() {
+    fn the_pooled_set_network_gradients_match_finite_differences() {
+        let layout = Dense;
         let set = toy(7);
-        let mut sc = Scorer::new(3, 2, 11);
-        for (k, p) in sc.cand.params.iter_mut().enumerate() {
-            *p += (uniform(5, k as u64) - 0.5) / 2.0;
-        }
-        for (k, p) in sc.ment.params.iter_mut().enumerate() {
-            *p += (uniform(6, k as u64) - 0.5) / 2.0;
+        let mut net = Net::new(4, 11);
+        for (k, p) in net.params.iter_mut().enumerate() {
+            *p += (uniform(5, k as u64) - 0.5) / 4.0;
         }
         let all: Vec<u32> = (0..set.len() as u32).collect();
-        let (_, gc, gm) = sc.loss_grad(&set, &all);
+        let (_, g) = net.loss_grad(&layout, &set, &all);
         let h = 1.0 / 1024.0;
         let mut checked = 0;
-        for net in 0..2 {
-            let n = if net == 0 {
-                sc.cand.params.len()
-            } else {
-                sc.ment.params.len()
-            };
-            for k in (0..n).step_by(7) {
-                let mut up = sc.clone();
-                let mut down = sc.clone();
-                if net == 0 {
-                    up.cand.params[k] += h;
-                    down.cand.params[k] -= h;
-                } else {
-                    up.ment.params[k] += h;
-                    down.ment.params[k] -= h;
-                }
-                let numeric = (up.loss(&set) - down.loss(&set)) / (2.0 * f64::from(h));
-                let analytic = f64::from(if net == 0 { gc[k] } else { gm[k] });
-                assert!(
-                    (numeric - analytic).abs() < 2e-3 * (1.0 + numeric.abs()),
-                    "net {net} param {k}: numeric {numeric} analytic {analytic}"
-                );
-                checked += 1;
-            }
+        for k in (0..net.params.len()).step_by(61) {
+            let mut up = net.clone();
+            let mut down = net.clone();
+            up.params[k] += h;
+            down.params[k] -= h;
+            let numeric =
+                (up.loss(&layout, &set) - down.loss(&layout, &set)) / (2.0 * f64::from(h));
+            let analytic = f64::from(g[k]);
+            assert!(
+                (numeric - analytic).abs() < 4e-3 * (1.0 + numeric.abs()),
+                "param {k}: numeric {numeric} analytic {analytic}"
+            );
+            checked += 1;
         }
         assert!(checked > 64);
     }
 
     #[test]
-    fn fitting_learns_a_dominant_candidate_feature_and_the_none_option() {
-        let mut set = Set::new(2, 1);
+    fn a_constant_input_has_no_effect_until_a_training_set_where_it_varies_standardises_it() {
+        let layout = Dense;
+        let set = toy(3);
+        let mut net = Net::new(4, 1);
+        let mut constant = Set::new();
+        for s in 0..set.len() {
+            let rows: Vec<[f32; 4]> = set.rows[set.range(s)].to_vec();
+            constant.push(0.5f32, &rows, &set.target[set.range(s)], 1.0);
+        }
+        net.standardise(&layout, &constant);
+        assert_eq!(net.scale[3], 0.0);
+        assert!(net.scale[0] > 0.0);
+        let mut w = Work::default();
+        let rows = &set.rows[set.range(5)];
+        let a = net.scores(&layout, &0.5, rows, &mut w);
+        let b = net.scores(&layout, &1024.0, rows, &mut w);
+        assert_eq!(a, b);
+        let before = (net.mean[0], net.scale[0]);
+        net.standardise(&layout, &set);
+        assert!(net.scale[3] > 0.0);
+        assert_eq!((net.mean[0], net.scale[0]), before);
+    }
+
+    #[test]
+    fn fitting_learns_a_dominant_feature_and_the_none_row() {
+        let layout = Dense;
+        let mut set = Set::new();
         for n in 0..1024u64 {
             let good = (n % 4) as usize;
             let knock = n % 8 == 0;
@@ -629,33 +776,36 @@ mod tests {
                 if knock && j == good {
                     continue;
                 }
-                rows.extend([
+                rows.push([
                     if j == good { 1.0 } else { 0.0 },
                     uniform(3, n * 8 + j as u64),
+                    0.0,
+                    0.0,
                 ]);
             }
-            let k = rows.len() / 2;
-            let target = if knock { k } else { good };
-            set.push(&rows, &[k as f32], &one_hot(k + 2, target), 1.0);
+            rows.push([0.0, 0.0, 1.0, 0.0]);
+            let k = rows.len();
+            let target = if knock { k - 1 } else { good };
+            let mut q = vec![0.0f32; k];
+            q[target] = 1.0;
+            set.push(0.0, &rows, &q, 1.0);
         }
-        let mut sc = Scorer::new(2, 1, 1);
-        sc.standardise(&set);
-        let losses = sc.fit(&set, 256, 9);
-        assert!(losses[255] < losses[0] / 4.0, "{losses:?}");
+        let mut net = Net::new(4, 1);
+        net.standardise(&layout, &set);
+        let losses = net.fit(&layout, &set, 128, 9);
+        assert!(losses[127] < losses[0] / 4.0, "{losses:?}");
         let mut w = Work::default();
-        let (c, m) = set.rows(1);
-        let mut p = sc.scores(c, m, &mut w);
+        let mut p = net.scores(&layout, &0.0, &set.rows[set.range(1)], &mut w);
         softmax(&mut p);
         assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
         assert!(p[1] > 0.75, "{p:?}");
-        let (c, m) = set.rows(0);
-        let mut p = sc.scores(c, m, &mut w);
+        let mut p = net.scores(&layout, &0.0, &set.rows[set.range(0)], &mut w);
         softmax(&mut p);
         assert!(p[3] > 0.5, "{p:?}");
     }
 
     #[test]
-    fn temperature_fit_recovers_a_known_scale() {
+    fn temperature_fit_recovers_a_known_scale_with_soft_targets() {
         let mut items = Vec::new();
         for n in 0..4096u64 {
             let u: Vec<f64> = (0..4)
@@ -673,11 +823,9 @@ mod tests {
                     break;
                 }
             }
-            items.push(Scored {
-                u,
-                target,
-                weight: 1.0,
-            });
+            let mut q = vec![0.0f32; 4];
+            q[target] = 1.0;
+            items.push(Scored { u, q, weight: 1.0 });
         }
         let t = temperature(&items);
         assert!(t > 1.75 && t < 2.25, "{t}");

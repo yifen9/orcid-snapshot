@@ -1,8 +1,10 @@
+mod agg;
 mod align;
 mod config;
 mod evidence;
 mod extract;
 mod fetch;
+mod fit;
 mod geo;
 mod io;
 mod logit;
@@ -18,6 +20,7 @@ mod ror;
 mod table;
 mod tables;
 mod topic;
+mod trust;
 mod union;
 
 #[cfg(test)]
@@ -90,6 +93,10 @@ enum Command {
         release: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        keys: Option<PathBuf>,
     },
     AlignPlace {
         #[arg(long, default_value = "config/snapshot.toml")]
@@ -98,6 +105,12 @@ enum Command {
         release: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
+        #[arg(long)]
+        org: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        keys: Option<PathBuf>,
     },
     AlignRole {
         #[arg(long, default_value = "config/snapshot.toml")]
@@ -199,9 +212,15 @@ fn main() -> Result<()> {
             config,
             release,
             threads,
+            out,
+            keys,
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
+            let log = match &out {
+                Some(d) => d.join("align-org.log"),
+                None => config.log_path("align-org"),
+            };
             align::run(&align::Options {
                 snapshot: config.out_dir(),
                 ror: config
@@ -213,20 +232,30 @@ fn main() -> Result<()> {
                 evidence: config.evidence_dir(),
                 names: config.names_path(),
                 neighbours: config.neighbours_path(),
-                out: config.align_dir(),
+                out: out.unwrap_or_else(|| config.align_dir()),
+                keys,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
-                log: config.log_path("align-org"),
+                log,
             })
         }
         Command::AlignPlace {
             config,
             release,
             threads,
+            org,
+            out,
+            keys,
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
+            let out = out.unwrap_or_else(|| config.align_dir());
+            let log = if out == config.align_dir() {
+                config.log_path("align-place")
+            } else {
+                out.join("align-place.log")
+            };
             place::run(&place::Options {
                 snapshot: config.out_dir(),
                 ror: config
@@ -237,11 +266,13 @@ fn main() -> Result<()> {
                     .join(format!("geonames-{}", config.reference.geonames_date)),
                 evidence: config.evidence_dir(),
                 institutions: config.institutions_path(),
-                out: config.align_dir(),
+                org: org.unwrap_or_else(|| out.clone()),
+                out,
+                keys,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
-                log: config.log_path("align-place"),
+                log,
             })
         }
         Command::AlignRole {

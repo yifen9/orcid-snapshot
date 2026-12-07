@@ -440,3 +440,48 @@ pub fn load(
         odd_orcids,
     })
 }
+
+pub fn selection(path: &Path, ms: &Mentions) -> Result<Vec<bool>> {
+    let odd: HashMap<&str, u64> = ms
+        .odd_orcids
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (s.as_str(), u64::MAX - k as u64))
+        .collect();
+    let mut keys: std::collections::HashSet<(u64, u64, u16, u8)> = std::collections::HashSet::new();
+    scan(path, &["orcid", "put_code", "host_index", "table"], |b| {
+        let orcid = texts(b, "orcid")?;
+        let put = values::<UInt64Type>(b, "put_code")?;
+        let host = values::<UInt16Type>(b, "host_index")?;
+        let table = texts(b, "table")?;
+        for r in 0..b.num_rows() {
+            let text = orcid.value(r);
+            let Some(code) = encode(text).or_else(|| odd.get(text).copied()) else {
+                continue;
+            };
+            let Some(t) = TABLES.iter().position(|x| *x == table.value(r)) else {
+                continue;
+            };
+            keys.insert((
+                code,
+                if put.is_valid(r) {
+                    put.value(r)
+                } else {
+                    NO_PUT
+                },
+                if host.is_valid(r) {
+                    host.value(r)
+                } else {
+                    NO_HOST
+                },
+                t as u8,
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(ms
+        .rows
+        .par_iter()
+        .map(|m| keys.contains(&(m.orcid, m.put_code, m.host, m.table)))
+        .collect())
+}

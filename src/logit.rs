@@ -221,29 +221,9 @@ impl Groups {
     }
 }
 
-pub fn em_reliability(evidence: &[(f64, f64)]) -> f64 {
-    let mut rho = 0.5;
-    for _ in 0..256 {
-        let mut sum = 0.0;
-        for &(agree, chance) in evidence {
-            let a = rho * agree;
-            let b = (1.0 - rho) * chance;
-            if a + b > 0.0 {
-                sum += a / (a + b);
-            }
-        }
-        let next = (sum / evidence.len().max(1) as f64).clamp(1e-9, 1.0 - 1e-9);
-        if (next - rho).abs() < 1e-12 {
-            rho = next;
-            break;
-        }
-        rho = next;
-    }
-    rho
-}
-
 pub fn em_prior(p_none: &[f64], prior: f64) -> (f64, f64) {
-    let prior = prior.clamp(1e-9, 1.0 - 1e-9);
+    const EDGE: f64 = 1.0 / 4_294_967_296.0;
+    let prior = prior.clamp(EDGE, 1.0 - EDGE);
     let mut pi = prior;
     for _ in 0..256 {
         let a = pi / prior;
@@ -252,8 +232,8 @@ pub fn em_prior(p_none: &[f64], prior: f64) -> (f64, f64) {
         for &p in p_none {
             sum += p * a / (p * a + (1.0 - p) * b);
         }
-        let next = (sum / p_none.len().max(1) as f64).clamp(1e-9, 1.0 - 1e-9);
-        if (next - pi).abs() < 1e-12 {
+        let next = (sum / p_none.len().max(1) as f64).clamp(EDGE, 1.0 - EDGE);
+        if (next - pi).abs() < EDGE {
             pi = next;
             break;
         }
@@ -262,33 +242,9 @@ pub fn em_prior(p_none: &[f64], prior: f64) -> (f64, f64) {
     (pi, (pi / prior).ln() - ((1.0 - pi) / (1.0 - prior)).ln())
 }
 
-pub fn evidence_posterior(p: &mut [f64], agree: &[f64], rho: f64) {
-    let chance = 1.0 / p.len().max(1) as f64;
-    let mut z = 0.0;
-    for (x, a) in p.iter_mut().zip(agree) {
-        *x *= rho * a + (1.0 - rho) * chance;
-        z += *x;
-    }
-    if z > 0.0 {
-        for x in p.iter_mut() {
-            *x /= z;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reliability_em_finds_the_mixture_weight() {
-        let mut ev = Vec::new();
-        for k in 0..1024 {
-            ev.push(if k % 4 == 0 { (0.0, 0.25) } else { (1.0, 0.25) });
-        }
-        let rho = em_reliability(&ev);
-        assert!(rho > 0.6 && rho < 0.8);
-    }
 
     #[test]
     fn prior_shift_moves_towards_the_observed_rate() {
@@ -296,13 +252,5 @@ mod tests {
         let (pi, shift) = em_prior(&p, 0.125);
         assert!(pi > 0.5);
         assert!(shift > 0.0);
-    }
-
-    #[test]
-    fn evidence_posterior_sums_to_one() {
-        let mut p = vec![0.5, 0.3, 0.2];
-        evidence_posterior(&mut p, &[0.0, 1.0, 0.0], 0.9);
-        assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        assert!(p[1] > 0.9);
     }
 }
