@@ -210,7 +210,7 @@ pub struct Set {
     pub cand: Vec<f32>,
     pub ment: Vec<f32>,
     pub start: Vec<u64>,
-    pub target: Vec<u32>,
+    pub target: Vec<f32>,
     pub weight: Vec<f32>,
 }
 
@@ -227,11 +227,11 @@ impl Set {
         }
     }
 
-    pub fn push(&mut self, cand: &[f32], ment: &[f32], target: usize, weight: f32) {
+    pub fn push(&mut self, cand: &[f32], ment: &[f32], target: &[f32], weight: f32) {
         self.cand.extend_from_slice(cand);
         self.ment.extend_from_slice(ment);
         self.start.push((self.cand.len() / self.dc) as u64);
-        self.target.push(target as u32);
+        self.target.extend_from_slice(target);
         self.weight.push(weight);
     }
 
@@ -245,7 +245,7 @@ impl Set {
     }
 
     pub fn len(&self) -> usize {
-        self.target.len()
+        self.weight.len()
     }
 
     pub fn options(&self) -> usize {
@@ -257,6 +257,18 @@ impl Set {
         let b = self.start[s + 1] as usize * self.dc;
         (&self.cand[a..b], &self.ment[s * self.dm..(s + 1) * self.dm])
     }
+
+    pub fn target(&self, s: usize) -> &[f32] {
+        let a = self.start[s] as usize + 2 * s;
+        let b = self.start[s + 1] as usize + 2 * (s + 1);
+        &self.target[a..b]
+    }
+}
+
+pub fn one_hot(options: usize, t: usize) -> Vec<f32> {
+    let mut q = vec![0.0; options];
+    q[t] = 1.0;
+    q
 }
 
 #[derive(Clone)]
@@ -338,11 +350,16 @@ impl Scorer {
         u.push(f64::from(o[0]));
         u.push(f64::from(o[1]));
         softmax(&mut u);
-        let t = set.target[s] as usize;
+        let q = set.target(s);
         let weight = f64::from(set.weight[s]);
-        let loss = -weight * u[t].max(f64::MIN_POSITIVE).ln();
+        let loss = -weight
+            * u.iter()
+                .zip(q)
+                .filter(|x| *x.1 > 0.0)
+                .map(|(p, &q)| f64::from(q) * p.max(f64::MIN_POSITIVE).ln())
+                .sum::<f64>();
         for (j, &pj) in u.iter().enumerate().take(k) {
-            let d = (weight * (pj - if j == t { 1.0 } else { 0.0 })) as f32;
+            let d = (weight * (pj - f64::from(q[j]))) as f32;
             if d != 0.0 {
                 w.dc.clear();
                 w.dc.push(d);
@@ -351,8 +368,8 @@ impl Scorer {
             }
         }
         let dn = [
-            (weight * (u[k] - if t == k { 1.0 } else { 0.0 })) as f32,
-            (weight * (u[k + 1] - if t == k + 1 { 1.0 } else { 0.0 })) as f32,
+            (weight * (u[k] - f64::from(q[k]))) as f32,
+            (weight * (u[k + 1] - f64::from(q[k + 1]))) as f32,
         ];
         self.ment.backward(&w.acts, &dn, gm, &mut w.scratch);
         loss
@@ -547,14 +564,20 @@ mod tests {
                 ]);
             }
             let ment = [k as f32, uniform(seed ^ 2, n)];
-            let target = (n as usize * 7) % (k + 2);
-            s.push(&rows, &ment, target, 0.5 + uniform(seed ^ 3, n));
+            let mut q: Vec<f32> = (0..k + 2)
+                .map(|j| uniform(seed ^ 4, n * 64 + j as u64))
+                .collect();
+            let z: f32 = q.iter().sum();
+            for x in q.iter_mut() {
+                *x /= z;
+            }
+            s.push(&rows, &ment, &q, 0.5 + uniform(seed ^ 3, n));
         }
         s
     }
 
     #[test]
-    fn listwise_softmax_gradients_match_finite_differences() {
+    fn listwise_softmax_gradients_with_soft_targets_match_finite_differences() {
         let set = toy(7);
         let mut sc = Scorer::new(3, 2, 11);
         for (k, p) in sc.cand.params.iter_mut().enumerate() {
@@ -613,7 +636,7 @@ mod tests {
             }
             let k = rows.len() / 2;
             let target = if knock { k } else { good };
-            set.push(&rows, &[k as f32], target, 1.0);
+            set.push(&rows, &[k as f32], &one_hot(k + 2, target), 1.0);
         }
         let mut sc = Scorer::new(2, 1, 1);
         sc.standardise(&set);

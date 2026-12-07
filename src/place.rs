@@ -8,7 +8,7 @@ use crate::mention::{
     self, GROUPS, Mention, Mentions, NO_HOST, NO_PUT, NO_SECTION, SECTIONS, TABLES, calibration,
     excluded, fold, holdout, key_hash,
 };
-use crate::mlp::{Scored, Scorer, Set, Work, softmax, temperature};
+use crate::mlp::{Scored, Scorer, Set, Work, one_hot, softmax, temperature};
 use crate::oa::{self, Oa};
 use crate::ror::{Ror, country_text};
 use crate::table::{
@@ -742,7 +742,7 @@ fn training_set(ctx: &Ctx, sample: &[u32], v: usize) -> (Set, usize, usize) {
                 };
                 knocked += usize::from(knock);
                 other += usize::from(t == k + 1);
-                s.push(&feats, &ment, t, ctx.rho[i as usize][v]);
+                s.push(&feats, &ment, &one_hot(k + 2, t), ctx.rho[i as usize][v]);
             }
             (s, knocked, other)
         })

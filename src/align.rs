@@ -5,7 +5,7 @@ use crate::mention::{
     self, GROUPS, Mention, Mentions, NO_HOST, NO_ORG, NO_PUT, NO_SECTION, NO_SOURCE, NO_YEAR,
     SECTIONS, TABLES, calibration, excluded, fold, holdout, key_hash,
 };
-use crate::mlp::{Scored, Scorer, Set, Work, softmax, temperature};
+use crate::mlp::{Scored, Scorer, Set, Work, one_hot, softmax, temperature};
 use crate::oa::{self, Oa};
 use crate::ror::{KINDS, OWN_STATUS, Ror, SOURCES, TYPES, country, country_text};
 use crate::table::{
@@ -56,18 +56,20 @@ const C_N: usize = 9;
 const C_CSHARE: usize = 10;
 const C_CLOGSHARE: usize = 11;
 const C_CN: usize = 12;
-const C_OA: usize = 13;
-const C_LOGOA: usize = 14;
-const C_HAS_OA: usize = 15;
-const C_REL: usize = 16;
-const C_ACTIVE: usize = 17;
-const C_CITY: usize = 18;
-const C_ADMIN: usize = 19;
-const C_CITY_STATED: usize = 20;
-const C_COUNTRY: usize = 21;
-const C_COUNTRY_STATED: usize = 22;
-const C_VIA: usize = 23;
-const C_TYPE: usize = 24;
+const C_R: usize = 13;
+const C_CR: usize = 14;
+const C_OA: usize = 15;
+const C_LOGOA: usize = 16;
+const C_HAS_OA: usize = 17;
+const C_REL: usize = 18;
+const C_ACTIVE: usize = 19;
+const C_CITY: usize = 20;
+const C_ADMIN: usize = 21;
+const C_CITY_STATED: usize = 22;
+const C_COUNTRY: usize = 23;
+const C_COUNTRY_STATED: usize = 24;
+const C_VIA: usize = 25;
+const C_TYPE: usize = 26;
 const C_GROUP: usize = C_TYPE + TYPE_BITS;
 pub const DC: usize = C_GROUP + GROUPS;
 
@@ -75,8 +77,9 @@ const M_COUNT: usize = 0;
 const M_COS: usize = 1;
 const M_NAME: usize = 2;
 const M_N: usize = 3;
-const M_OA: usize = 4;
-const M_GROUP: usize = 5;
+const M_R: usize = 4;
+const M_OA: usize = 5;
+const M_GROUP: usize = 6;
 pub const DM: usize = M_GROUP + GROUPS;
 
 pub const E_OWN: u16 = 1;
@@ -104,6 +107,8 @@ pub fn candidate_inputs() -> Vec<String> {
             "form_city_share",
             "log_smoothed_form_city_share",
             "log_form_city_labelled",
+            "log_smoothed_form_reliable_fraction",
+            "log_smoothed_form_city_reliable_fraction",
             "oa_share",
             "log_oa_share",
             "oa_present",
@@ -130,6 +135,7 @@ pub fn mention_inputs() -> Vec<String> {
         "best_text_cosine",
         "any_exact_name",
         "log_form_labelled",
+        "log_smoothed_form_reliable_fraction",
         "oa_present",
     ]
     .iter()
@@ -252,13 +258,14 @@ impl FormStats {
         exclude_fold: Option<usize>,
         exclude_own: Option<u32>,
         rho: &[f32],
-    ) -> (f32, Vec<(u32, f32)>) {
+    ) -> (f32, f32, Vec<(u32, f32)>) {
         let f = key as usize;
         if key == u32::MAX || f + 1 >= self.start.len() {
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         }
         let mut list: Vec<(u32, f64)> = Vec::new();
         let mut n = 0.0;
+        let mut reliable = 0.0;
         for (r, own, mass) in &self.entries[self.start[f] as usize..self.start[f + 1] as usize] {
             if Some(*own) == exclude_own {
                 continue;
@@ -271,6 +278,7 @@ impl FormStats {
                 .sum();
             n += base;
             let v = base * f64::from(rho[*own as usize]);
+            reliable += v;
             if v <= 0.0 {
                 continue;
             }
@@ -280,10 +288,11 @@ impl FormStats {
             }
         }
         if n <= 0.0 {
-            return (0.0, Vec::new());
+            return (0.0, 0.0, Vec::new());
         }
         (
             n as f32,
+            (reliable / n) as f32,
             list.into_iter().map(|(r, v)| (r, (v / n) as f32)).collect(),
         )
     }
@@ -410,6 +419,8 @@ pub struct Built {
     pub cands: Vec<Cand>,
     pub n: f32,
     pub n_city: f32,
+    pub r: f32,
+    pub r_city: f32,
     pub any_name: bool,
     pub has_oa: bool,
     pub active: u8,
@@ -460,6 +471,21 @@ fn kind_score(kind: u8) -> f32 {
 
 fn ln1(x: f32) -> f32 {
     (1.0 + x).ln()
+}
+
+pub fn reliable_left(r: f32, shares: &[(u32, f32)], drop: Option<u32>) -> f32 {
+    let gone: f32 = shares
+        .iter()
+        .filter(|x| Some(x.0) == drop)
+        .map(|x| x.1)
+        .sum();
+    if gone <= 0.0 {
+        return r;
+    }
+    if 1.0 - gone <= f32::EPSILON {
+        return 0.0;
+    }
+    ((r - gone) / (1.0 - gone)).clamp(0.0, 1.0)
 }
 
 pub fn without(n: f32, shares: Vec<(u32, f32)>, drop: Option<u32>) -> (f32, Vec<(u32, f32)>) {
@@ -519,7 +545,8 @@ impl Ctx<'_> {
         }
         let fold_out = self.contributes(m).then(|| fold(m.orcid));
         let own_out = (leave && m.own != 0).then_some(m.own);
-        let (n, shares) = self.stats.of(m.form, fold_out, own_out, view.rho);
+        let (n, r, shares) = self.stats.of(m.form, fold_out, own_out, view.rho);
+        b.r = reliable_left(r, &shares, drop);
         let (n, shares) = without(n, shares, drop);
         b.n = n;
         let total: f32 = shares.iter().map(|x| x.1).sum();
@@ -528,9 +555,10 @@ impl Ctx<'_> {
             c.share = s;
             c.pick = s / total;
         }
-        let (n_city, city_shares) =
+        let (n_city, r_city, city_shares) =
             self.city_stats
                 .of(self.city_key[idx], fold_out, own_out, view.rho);
+        b.r_city = reliable_left(r_city, &city_shares, drop);
         let (n_city, city_shares) = without(n_city, city_shares, drop);
         b.n_city = n_city;
         for (r, s) in city_shares {
@@ -589,9 +617,7 @@ impl Ctx<'_> {
         }
         if with_own {
             for &t in &own.targets {
-                let c = entry(&mut cands, t);
-                c.own = true;
-                c.via |= own.via_successor;
+                entry(&mut cands, t).own = true;
             }
         }
         cands.retain(|c| c.keep || c.own);
@@ -640,6 +666,8 @@ pub fn features(
         x[C_CSHARE] = c.city_share;
         x[C_CLOGSHARE] = smooth(c.city_share, b.n_city);
         x[C_CN] = ln1(b.n_city);
+        x[C_R] = smooth(b.r, b.n);
+        x[C_CR] = smooth(b.r_city, b.n_city);
         if oa {
             x[C_OA] = c.oa;
             x[C_LOGOA] = (c.oa + FLOOR).ln();
@@ -675,6 +703,7 @@ pub fn features(
     y[M_COS] = best;
     y[M_NAME] = f32::from(u8::from(name));
     y[M_N] = ln1(b.n);
+    y[M_R] = smooth(b.r, b.n);
     if oa {
         y[M_OA] = 1.0;
     }
@@ -793,6 +822,41 @@ pub fn metric_keys(m: &Mention) -> Vec<(u8, String)> {
     ]
 }
 
+pub fn soft_target(prior: &[f64], t: usize, rho: f64) -> Vec<f32> {
+    let chance = 1.0 / prior.len().max(1) as f64;
+    let mut q: Vec<f64> = prior
+        .iter()
+        .enumerate()
+        .map(|(j, &p)| p * (rho * f64::from(u8::from(j == t)) + (1.0 - rho) * chance))
+        .collect();
+    let z: f64 = q.iter().sum();
+    if z > 0.0 {
+        for x in q.iter_mut() {
+            *x /= z;
+        }
+    } else {
+        q = vec![0.0; prior.len()];
+        q[t] = 1.0;
+    }
+    q.into_iter().map(|x| x as f32).collect()
+}
+
+pub fn blind_prior(main: &Built, blind: &Built, p_blind: &[f64], truth: u32) -> Vec<f64> {
+    let kb = blind.cands.len();
+    let mut prior: Vec<f64> = main
+        .cands
+        .iter()
+        .map(|c| match blind.cands.iter().position(|x| x.ror == c.ror) {
+            Some(j) => p_blind[j],
+            None if c.ror == truth => p_blind[kb + 1],
+            None => 0.0,
+        })
+        .collect();
+    prior.push(p_blind[kb]);
+    prior.push(p_blind[kb + 1]);
+    prior
+}
+
 fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, usize, usize) {
     let rows = &ctx.mentions.rows;
     let parts: Vec<(Set, usize, usize)> = sample
@@ -800,6 +864,8 @@ fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, 
         .map(|chunk| {
             let mut s = Set::new(DC, DM);
             let mut feats = Vec::new();
+            let mut blind_feats = Vec::new();
+            let mut w = Work::default();
             let mut knocked = 0;
             let mut other = 0;
             for &i in chunk {
@@ -815,14 +881,26 @@ fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, 
                 );
                 let ment = features(&b, m, ctx.ror, model.internal, &mut feats);
                 let k = b.cands.len();
-                let t = if knock {
-                    k
-                } else {
-                    b.cands.iter().position(|c| c.ror == truth).unwrap_or(k + 1)
-                };
                 knocked += usize::from(knock);
+                if knock {
+                    s.push(&feats, &ment, &one_hot(k + 2, k), 1.0);
+                    continue;
+                }
+                let t = b.cands.iter().position(|c| c.ror == truth).unwrap_or(k + 1);
                 other += usize::from(t == k + 1);
-                s.push(&feats, &ment, t, model.rho[m.own as usize]);
+                let prior = if leave {
+                    let mut p = model.check.scores(&feats, &ment, &mut w);
+                    softmax(&mut p);
+                    p
+                } else {
+                    let blind = ctx.build(i as usize, model.view(), true, false, None);
+                    let bm = features(&blind, m, ctx.ror, model.internal, &mut blind_feats);
+                    let mut p = model.check.scores(&blind_feats, &bm, &mut w);
+                    softmax(&mut p);
+                    blind_prior(&b, &blind, &p, truth)
+                };
+                let q = soft_target(&prior, t, f64::from(model.rho[m.own as usize]));
+                s.push(&feats, &ment, &q, 1.0);
             }
             (s, knocked, other)
         })
@@ -1950,12 +2028,12 @@ pub fn run(o: &Options) -> Result<()> {
                 "evidence": o.evidence, "text_names": o.names, "text_neighbours": o.neighbours,
             },
             "scheme": {
-                "labels": "every own id is a noisy label: its crosswalked active ROR records, with no country filter or vote; a mention trains the scorer when its id resolves to exactly one record, weighted by the id's learned reliability",
+                "labels": "every own id is a noisy label: its crosswalked active ROR records, with no country filter or vote; a mention trains the scorer when its id resolves to exactly one record, with weight 1 and a soft target over candidates, none and other proportional to prior x (rho x agree + (1 - rho) / options), where rho is the id's learned reliability, agree is 1 on the label's option, and the prior is the reliability scorer's posterior on the id-blind table of the same mention (for the label's record when that table does not list it, its other mass; 0 for other candidates it does not list); round 0 targets are one-hot",
                 "scorer": format!("each candidate gets a score from an MLP with two hidden layers of {} relu units over generic evidence (candidate_inputs); none and other get scores from an MLP with two hidden layers of {} units over mention-level summaries (mention_inputs); a listwise softmax over candidates, none and other is fitted by Adam with a fixed seed on knocked-out and masked training mentions", crate::mlp::HIDDEN, crate::mlp::SMALL),
                 "masked": "a masked posterior hides the mention's own id: it is neither a candidate nor evidence, and the mention's person is left out of the form statistics through the fold",
-                "reliability": format!("{ROUNDS} rounds alternate {EPOCHS} epochs of fitting (warm start) with re-estimating each (source, id) reliability as (sum of the masked posteriors its mentions put on its crosswalked record, 0 when retrieval misses it, + {SMOOTH} x source mean) / (mentions + {SMOOTH}), over at most {PER_ID} hashed mentions per id; the posterior comes from a second scorer of the same form (reliability_scorer) fitted in each round on the same weighted labels with the mention's id left out of the form statistics as well, so that no id vouches for itself; round 0 weights are 1; the fourth fit uses the third estimate and inference uses the fourth"),
-                "form_share": "the share of other persons with the same form whose own-id label names the candidate, each label weighted by its id's learned reliability while the denominator counts every labelled person, so the unreliable part of a label points nowhere; each person counts once per form, split evenly over their labels; form_labelled is the labelled person count; each model uses its own reliabilities",
-                "form_city_share": "the same share over mentions with the same form and stated city",
+                "reliability": format!("{ROUNDS} rounds alternate {EPOCHS} epochs of fitting (warm start) with re-estimating each (source, id) reliability as (sum of the masked posteriors its mentions put on its crosswalked record, 0 when retrieval misses it, + {SMOOTH} x source mean) / (mentions + {SMOOTH}), over at most {PER_ID} hashed mentions per id; the posterior comes from a second scorer of the same form (reliability_scorer) fitted in each round on soft targets of the same form over its own id-blind table, with the mention's id left out of the form statistics as well, so that no id vouches for itself; round 0 weights are 1; the fourth fit uses the third estimate and inference uses the fourth"),
+                "form_share": "the share of other persons with the same form whose own-id label names the candidate, each label weighted by its id's learned reliability while the denominator counts every labelled person, so the unreliable part of a label points nowhere; each person counts once per form, split evenly over their labels; form_labelled is the labelled person count; form_reliable_fraction is the reliability-weighted part of that count (sum of rho x person mass / sum of person mass), smoothed as ln((r n + 1) / (n + 1)), an input for every candidate and for the mention network; each model uses its own reliabilities",
+                "form_city_share": "the same share and reliable fraction over mentions with the same form and stated city",
                 "text": "bge-m3 neighbours of the raw organisation name and stated country: 16 ROR records in the stated country and 4 worldwide, joined by raw name and raw country; the cosine is an input for every candidate, 0 when absent",
                 "folds": "4 folds by splitmix64(orcid code) & 3; a contributing mention uses only the other folds in its form shares",
                 "holdout": "persons with (splitmix64(orcid code) >> 8) & 15 == 0 are held out; == 1 is the calibration fold, used only to fit one temperature per model; both are excluded from every fit, the form statistics, the reliability estimate and the city prior",
@@ -2197,18 +2275,18 @@ mod tests {
         ];
         let stats = FormStats::build(&ms);
         let ones = vec![1.0f32; ms.owns.len()];
-        let (n, shares) = stats.of(0, None, None, &ones);
+        let (n, _, shares) = stats.of(0, None, None, &ones);
         assert_eq!(n, 2.0);
         assert_eq!(shares, vec![(0, 0.5), (2, 0.5)]);
-        let (n, shares) = stats.of(0, Some(fold(a)), None, &ones);
+        let (n, _, shares) = stats.of(0, Some(fold(a)), None, &ones);
         assert_eq!(n, 1.0);
         assert_eq!(shares, vec![(2, 1.0)]);
-        let (n, shares) = stats.of(0, None, Some(3), &ones);
+        let (n, _, shares) = stats.of(0, None, Some(3), &ones);
         assert_eq!(n, 1.0);
         assert_eq!(shares, vec![(0, 1.0)]);
         let mut rho = ones.clone();
         rho[3] = 0.25;
-        let (n, shares) = stats.of(0, None, None, &rho);
+        let (n, _, shares) = stats.of(0, None, None, &rho);
         assert_eq!(n, 2.0);
         assert_eq!(shares, vec![(0, 0.5), (2, 0.125)]);
         assert_eq!(stats.excluded_contributors, 0);
@@ -2227,14 +2305,14 @@ mod tests {
             .collect();
         let stats = FormStats::build(&ms);
         let mut rho = vec![1.0f32; ms.owns.len()];
-        let (n, shares) = stats.of(0, None, None, &rho);
-        assert_eq!((n, shares), (4.0, vec![(2, 1.0)]));
+        let (n, r1, shares) = stats.of(0, None, None, &rho);
+        assert_eq!((n, r1, shares), (4.0, 1.0, vec![(2, 1.0)]));
         rho[3] = 1.0 / 64.0;
-        let (n, shares) = stats.of(0, None, None, &rho);
-        assert_eq!((n, shares), (4.0, vec![(2, 1.0 / 64.0)]));
+        let (n, r1, shares) = stats.of(0, None, None, &rho);
+        assert_eq!((n, r1, shares), (4.0, 1.0 / 64.0, vec![(2, 1.0 / 64.0)]));
         rho[3] = 0.0;
-        let (n, shares) = stats.of(0, None, None, &rho);
-        assert_eq!(n, 4.0);
+        let (n, r1, shares) = stats.of(0, None, None, &rho);
+        assert_eq!((n, r1), (4.0, 0.0));
         assert!(shares.is_empty());
         let _ = r;
     }
@@ -2269,8 +2347,198 @@ mod tests {
         assert_eq!(knocked, sample.len());
         for s in 0..set.len() {
             let k = (set.start[s + 1] - set.start[s]) as u32;
-            assert_eq!(set.target[s], k);
+            assert_eq!(
+                set.target(s),
+                one_hot(k as usize + 2, k as usize).as_slice()
+            );
         }
+    }
+
+    #[test]
+    fn the_reliable_fraction_is_the_reliability_weighted_part_of_the_labelled_mass() {
+        let (_, mut ms) = toy();
+        let name = ms.rows[0].name;
+        let people: Vec<u64> = (0..).filter(|&k| !excluded(k)).take(8).collect();
+        ms.rows = people
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &p)| {
+                let own = [1, 2, 3][i % 3];
+                let copies = 1 + i % 2;
+                (0..copies).map(move |c| mention(p, (i * 4 + c) as u64, name, 0, own, 0))
+            })
+            .collect();
+        let stats = FormStats::build(&ms);
+        let rho = vec![0.0f32, 0.5, 0.25, 0.125];
+        let base = |exclude: Option<usize>| -> (f64, f64) {
+            people
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| Some(fold(**p)) != exclude)
+                .map(|(i, _)| (1.0, f64::from(rho[[1, 2, 3][i % 3]])))
+                .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+        for exclude in [None, Some(fold(people[0]))] {
+            let (n, r, shares) = stats.of(0, exclude, None, &rho);
+            let (total, reliable) = base(exclude);
+            assert!((f64::from(n) - total).abs() < 1e-6);
+            assert!((f64::from(r) - reliable / total).abs() < 1e-6, "{r}");
+            let mass: f32 = shares.iter().map(|x| x.1).sum();
+            assert!((mass - r).abs() < 1e-6);
+        }
+        assert_eq!(reliable_left(1.0, &[(0, 0.5), (2, 0.5)], Some(0)), 1.0);
+        assert_eq!(reliable_left(0.5, &[(0, 0.25)], None), 0.5);
+    }
+
+    #[test]
+    fn the_soft_target_is_the_one_hot_label_at_full_reliability_and_the_id_blind_posterior_at_none()
+    {
+        let prior = [0.5, 0.25, 0.125, 0.125];
+        assert_eq!(soft_target(&prior, 1, 1.0), vec![0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(soft_target(&prior, 1, 0.0), vec![0.5, 0.25, 0.125, 0.125]);
+        let (r, ms) = toy();
+        let p = parts(&ms);
+        let c = ctx(&ms, &r, &p);
+        let meta = own_meta(&ms);
+        let mut model = fit_model(&c, &pools(&ms), &meta, true, 4, &|_: &str| ()).model;
+        let sample: Vec<u32> = (0..ms.rows.len() as u32)
+            .filter(|&i| {
+                let m = &ms.rows[i as usize];
+                !ms.label(m).is_empty()
+                    && !excluded(m.orcid)
+                    && !key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT)
+            })
+            .collect();
+        model.rho = vec![1.0; ms.owns.len()];
+        let (set, _, _) = training_set(&c, &sample, &model, false);
+        for (s, &i) in sample.iter().enumerate() {
+            let b = c.build(i as usize, model.view(), false, false, None);
+            let truth = ms.label(&ms.rows[i as usize])[0];
+            let k = b.cands.len();
+            let t = b.cands.iter().position(|x| x.ror == truth).unwrap_or(k + 1);
+            assert_eq!(set.target(s), one_hot(k + 2, t).as_slice());
+        }
+        model.rho = vec![0.0; ms.owns.len()];
+        let (set, _, _) = training_set(&c, &sample, &model, true);
+        let mut w = Work::default();
+        let mut feats = Vec::new();
+        for (s, &i) in sample.iter().enumerate() {
+            let m = &ms.rows[i as usize];
+            let b = c.build(i as usize, model.view(), true, false, None);
+            let ment = features(&b, m, &r, true, &mut feats);
+            let mut p = model.check.scores(&feats, &ment, &mut w);
+            softmax(&mut p);
+            assert_eq!(set.target(s).len(), p.len());
+            for (q, x) in set.target(s).iter().zip(&p) {
+                assert!((f64::from(*q) - x).abs() < 1e-6, "{q} {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_id_labelling_most_of_a_form_loses_while_an_id_that_alone_retrieves_its_record_keeps_it()
+     {
+        let records = 9usize;
+        let mut r = Ror {
+            ids: (0..records).map(|k| format!("{k:03}")).collect(),
+            active: vec![true; records],
+            status: vec!["active".into(); records],
+            types: vec![1; records],
+            successors: vec![vec![]; records],
+            locations: vec![vec![]; records],
+            countries: vec![vec![cc("US")]; records],
+            related: vec![vec![]; records],
+            ..Ror::default()
+        };
+        let mut strings = Strings::new();
+        let mut forms = Vec::new();
+        let named = [0usize, 2, 3, 4, 5, 6, 7];
+        for &k in &named {
+            let name = format!("organisation {k}");
+            r.names.insert(
+                name.clone(),
+                vec![(
+                    cc("US"),
+                    NameHit {
+                        ror: k as u32,
+                        kind: 1,
+                        via_successor: false,
+                    },
+                )],
+            );
+            forms.push((strings.id(name), cc("US")));
+        }
+        forms.push((strings.id("delta lab".into()), cc("US")));
+        for k in 0..records {
+            r.crosswalk
+                .insert((1, format!("{}", 100 + k)), vec![k as u32]);
+        }
+        let mut owns = vec![crate::ror::Own::default()];
+        let mut ror_own = Vec::new();
+        let mut rg_own = Vec::new();
+        for k in 0..records {
+            ror_own.push(owns.len() as u32);
+            owns.push(r.resolve("ROR", &format!("{k:03}")));
+            rg_own.push(owns.len() as u32);
+            owns.push(r.resolve("RINGGOLD", &format!("{}", 100 + k)));
+        }
+        let wrong = rg_own[1];
+        let delta = forms.len() as u32 - 1;
+        let mut plan: Vec<(u32, u32, u8)> = Vec::new();
+        plan.extend([(0, ror_own[0], 0); 2]);
+        plan.extend([(0, wrong, 1); 6]);
+        for (f, &k) in named.iter().enumerate().skip(1) {
+            plan.extend([(f as u32, ror_own[k], 0); 2]);
+            plan.extend([(f as u32, rg_own[k], 1); 2]);
+        }
+        plan.extend([(delta, ror_own[8], 0); 4]);
+        let mut rows = Vec::new();
+        let mut next = 0u64;
+        for k in 0..8 * plan.len() {
+            next = kept(next + 1);
+            let (form, own, source) = plan[k % plan.len()];
+            rows.push(mention(
+                next,
+                k as u64,
+                forms[form as usize].0,
+                form,
+                own,
+                source,
+            ));
+        }
+        let ms = Mentions {
+            rows,
+            strings,
+            ids: Strings::new(),
+            forms,
+            owns,
+            odd_orcids: Vec::new(),
+        };
+        let p = parts(&ms);
+        let c = ctx(&ms, &r, &p);
+        let meta = own_meta(&ms);
+        let model = fit_model(&c, &pools(&ms), &meta, true, 512, &|_: &str| ()).model;
+        let rho = model.rho.clone();
+        assert!(rho[wrong as usize] < 0.5, "{rho:?}");
+        let models = [model.clone(), model];
+        let p_of = |out: &Out, ror: u32| {
+            out.cands
+                .iter()
+                .find(|x| x.ror == ror)
+                .map_or(0.0, |x| x.p[1])
+        };
+        let first = |own: u32| {
+            (0..ms.rows.len())
+                .find(|&i| ms.rows[i].own == own)
+                .unwrap_or(0)
+        };
+        let out = infer(&c, &models, first(wrong));
+        assert_eq!(out.top.map(|t| t.0), Some(0), "{rho:?} {out:?}");
+        assert!(p_of(&out, 0) > p_of(&out, 1), "{rho:?} {out:?}");
+        let out = infer(&c, &models, first(ror_own[8]));
+        assert_eq!(out.top.map(|t| t.0), Some(8), "{rho:?} {out:?}");
+        assert!(p_of(&out, 8) > out.p_none[1], "{rho:?} {out:?}");
+        assert!(p_of(&out, 8) > out.p_other[1], "{rho:?} {out:?}");
     }
 
     #[test]
