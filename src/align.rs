@@ -1,7 +1,7 @@
 use crate::agg::{Agg, NO_KEY, Reading};
 use crate::fit::{
-    self, Built, CHECK, Fitted, Inputs, Model, Pass, SALT_CHECK, evidence, exclusion_counts,
-    listing, mixed, select, source_name, stratum, theta,
+    self, Built, CHECK, Fitted, Inputs, Model, Pass, SALT_CHECK, exclusion_counts, listing, mixed,
+    select, source_name, statistic, stratum, theta,
 };
 use crate::geo::Gazetteer;
 use crate::io::{Log, write_json};
@@ -623,7 +623,7 @@ pub fn infer(org: &Org, models: &[&Model; 2], aggs: &[&[Agg]; 2], i: usize) -> O
         let (b, d) = org.detail(i, v, Inputs::plain(aggs[v]));
         let pt = theta(org, v, model, &b, Some(s), &mut w);
         let trust = if labelled {
-            let (e, o) = evidence(&b, &pt, &label);
+            let (e, o) = statistic(&b, &pt, &label);
             model.trust.w(m.own, trust::cell(e, o))
         } else {
             0.0
@@ -1280,7 +1280,7 @@ pub fn run(o: &Options) -> Result<()> {
                 "scorer": format!("one set network per model: every row (candidates, none, other) passes the same encoder of two relu layers of {}, mean and max pooling over all rows give the context, one head scores each row from its encoding and the context, a listwise softmax over all rows", crate::mlp::HIDDEN),
                 "aggregates": "form and form-and-city aggregates are the mean first-order posterior of other persons (labelled and unlabelled, each person weighing 1 per key); a reader drops its own fold and, when labelled, every holder of its own id; masses below 2^-8 in a first-order posterior merge into other",
                 "labels": "an own id is a noisy label T (its crosswalked records split evenly); training targets are T's listed records, T's unlisted share going to other, weighted by the learned per-mention trust w",
-                "trust": "w = rho_k f1(c) / (rho_k f1(c) + (1 - rho_k) f0(c)) with c = (bin of the id-blind mass on T, bin of the largest other option); f1 and f0 are shared 16 x 16 tables, rho_k shrinks towards its source mean with weight 4, fitted by EM on at most 256 units per id",
+                "trust": "w = rho_k f1(c) / (rho_k f1(c) + (1 - rho_k) f0(c)) with c = (bin of the id-blind mass on T's listed records, bin of the largest other option, other and none included); f1 and f0 are shared 16 x 16 tables, rho_k shrinks towards its source mean with weight 4, fitted by EM on at most 256 units per id; f0 is the distribution of the same statistic for a decoy label (the label of another unit of the pool in hashed order), so that only f1 and rho are fitted",
                 "posterior": "p = w delta_T + (1 - w) p_theta, p_masked = p_theta; unlabelled mentions have w = 0",
                 "rounds": format!("{} rounds of {} epochs; round 0 starts from the listed share of T and empty aggregates; rounds 1 to 3 read aggregates of the previous round's first-order posteriors; 1/8 of units are knocked out (T leaves every channel, its aggregate mass moves to none, target none), 1/2 read empty aggregates", fit::ROUNDS, fit::EPOCHS),
                 "shift": "a none logit shift per table-section group and labelled or not (20 strata), fitted by EM on at most 2^16 mentions each, applied to every mention of the stratum including p_masked",

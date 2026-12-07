@@ -27,6 +27,7 @@ pub const SALT_RHO: u64 = 8;
 pub const SALT_CALIB: u64 = 16;
 pub const SALT_CHECK: u64 = 32;
 pub const SALT_DROP: u64 = 64;
+pub const SALT_DECOY: u64 = 128;
 const LOWEST: usize = 32;
 const LOWEST_MIN: u32 = 16;
 const BINS: usize = 16;
@@ -146,6 +147,27 @@ pub fn evidence<H, R>(b: &Built<H, R>, p: &[f64], label: &[(u32, f64)]) -> (f64,
     if unlisted {
         used[k + 1] = true;
         e += p[k + 1];
+    }
+    let star = p
+        .iter()
+        .zip(&used)
+        .filter(|x| !*x.1)
+        .map(|x| *x.0)
+        .fold(0.0, f64::max);
+    (e.min(1.0), star)
+}
+
+pub fn statistic<H, R>(b: &Built<H, R>, p: &[f64], label: &[(u32, f64)]) -> (f64, f64) {
+    let k = b.k();
+    let mut used = vec![false; k + 2];
+    let mut e = 0.0;
+    for &(t, _) in label {
+        if let Ok(j) = b.opts.binary_search(&t)
+            && !used[j]
+        {
+            used[j] = true;
+            e += p[j];
+        }
     }
     let star = p
         .iter()
@@ -345,35 +367,70 @@ pub fn units<P: Pass>(pass: &P) -> Units {
     }
 }
 
+pub struct Cells {
+    pub items: Vec<Item>,
+    pub first: Vec<Item>,
+    pub decoys: Vec<u16>,
+    pub first_decoys: Vec<u16>,
+}
+
+pub fn decoy_labels<P: Pass>(pass: &P, pool: &[u32]) -> Vec<Vec<(u32, f64)>> {
+    let rows = &pass.mentions().rows;
+    let labels: Vec<Vec<(u32, f64)>> = pool.par_iter().map(|&i| pass.label(i as usize)).collect();
+    let mut order: Vec<(u64, u32)> = pool
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| (key_hash(&rows[i as usize], SALT_DECOY), j as u32))
+        .collect();
+    order.par_sort_unstable();
+    let n = order.len();
+    let mut out = vec![Vec::new(); n];
+    for (k, &(_, j)) in order.iter().enumerate() {
+        let own = &labels[j as usize];
+        let mut step = 1;
+        while step < n && labels[order[(k + step) % n].1 as usize] == *own {
+            step += 1;
+        }
+        out[j as usize] = labels[order[(k + step) % n].1 as usize].clone();
+    }
+    out
+}
+
 fn cells<P: Pass>(
     pass: &P,
     v: usize,
     model: &Model,
     list: &[u32],
+    decoys: &[Vec<(u32, f64)>],
     aggs: &[Agg],
     meta: &[(u8, u32)],
-) -> Vec<(Item, Item)> {
+) -> Cells {
     let rows = &pass.mentions().rows;
-    list.par_chunks(1 << 10)
-        .flat_map_iter(|chunk| {
+    let all: Vec<(Item, Item, u16, u16)> = list
+        .par_chunks(1 << 10)
+        .zip(decoys.par_chunks(1 << 10))
+        .flat_map_iter(|(chunk, ds)| {
             let mut w = Work::default();
             chunk
                 .iter()
-                .map(|&i| {
+                .zip(ds)
+                .map(|(&i, decoy)| {
                     let i = i as usize;
                     let m = &rows[i];
                     let label = pass.label(i);
                     let s = stratum(m, true);
                     let b = pass.build(i, v, Inputs::plain(aggs));
                     let p = theta(pass, v, model, &b, Some(s), &mut w);
-                    let (e, o) = evidence(&b, &p, &label);
-                    let c = if aggs.is_empty() {
-                        trust::cell(e, o)
+                    let (e, o) = statistic(&b, &p, &label);
+                    let (de, dout) = statistic(&b, &p, decoy);
+                    let (c, dc) = if aggs.is_empty() {
+                        (trust::cell(e, o), trust::cell(de, dout))
                     } else {
                         let b1 = pass.build(i, v, Inputs::plain(&[]));
                         let p1 = theta(pass, v, model, &b1, Some(s), &mut w);
-                        let (e1, o1) = evidence(&b1, &p1, &label);
-                        trust::cell(e1, o1)
+                        let (e1, o1) = statistic(&b1, &p1, &label);
+                        let (d1, do1) = statistic(&b1, &p1, decoy);
+                        (trust::cell(e1, o1), trust::cell(d1, do1))
                     };
                     let source = meta[m.own as usize].0;
                     (
@@ -387,11 +444,26 @@ fn cells<P: Pass>(
                             source,
                             cell: c,
                         },
+                        trust::cell(de, dout),
+                        dc,
                     )
                 })
                 .collect::<Vec<_>>()
         })
-        .collect()
+        .collect();
+    let mut out = Cells {
+        items: Vec::with_capacity(all.len()),
+        first: Vec::with_capacity(all.len()),
+        decoys: Vec::with_capacity(all.len()),
+        first_decoys: Vec::with_capacity(all.len()),
+    };
+    for (a, b, c, d) in all {
+        out.items.push(a);
+        out.first.push(b);
+        out.decoys.push(c);
+        out.first_decoys.push(d);
+    }
+    out
 }
 
 pub fn trust_of<P: Pass>(
@@ -409,7 +481,7 @@ pub fn trust_of<P: Pass>(
     }
     let b = pass.build(i, v, Inputs::plain(aggs));
     let p = theta(pass, v, model, &b, Some(stratum(m, true)), w);
-    let (e, o) = evidence(&b, &p, &label);
+    let (e, o) = statistic(&b, &p, &label);
     model.trust.w(m.own, trust::cell(e, o))
 }
 
@@ -570,7 +642,7 @@ fn posts<P: Pass>(pass: &P, v: usize, model: &Model) -> Result<Posts> {
         let w1 = if label.is_empty() {
             0.0
         } else {
-            let (e, o) = evidence(&b, &p, &label);
+            let (e, o) = statistic(&b, &p, &label);
             model.trust.w1(m.own, trust::cell(e, o))
         };
         first_order(&b, &p, &label, w1)
@@ -665,6 +737,7 @@ pub fn fit<P: Pass>(
         .iter()
         .map(|&i| model.trust.rho[rows[i as usize].own as usize] as f32)
         .collect();
+    let decoys = decoy_labels(pass, &u.pool);
     let mut aggs: Vec<Agg> = Vec::new();
     let mut rounds = Vec::new();
     let mut samples = 0;
@@ -680,22 +753,22 @@ pub fn fit<P: Pass>(
         let (pi, shift) = shifts(pass, v, &model, &u.strata, &aggs);
         model.pi = pi;
         model.shift = shift;
-        let items = cells(pass, v, &model, &u.pool, &aggs, meta);
-        let (a, b): (Vec<Item>, Vec<Item>) = items.into_iter().unzip();
+        let cs = cells(pass, v, &model, &u.pool, &decoys, &aggs, meta);
         let prev = model.trust.rho.clone();
-        model.trust = trust::fit(&a, &prev, meta, SOURCES.len());
-        trust::fit_first(&mut model.trust, &b);
+        model.trust = trust::fit(&cs.items, &cs.decoys, &prev, meta, SOURCES.len());
+        trust::fit_first(&mut model.trust, &cs.first, &cs.first_decoys);
         w = weights(pass, v, &model, &u.train, &aggs);
         let mean_w = ordered_sum(&w.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>())
             / w.len().max(1) as f64;
         say(&format!(
-            "{} round {r}: {samples} units, {options} options, none prior {:.4}, {unlisted} labels unlisted, losses {losses:?}, shift {:?}, trust iterations {} and {}, source means {:?}, mean training trust {mean_w:.4}",
+            "{} round {r}: {samples} units, {options} options, none prior {:.4}, {unlisted} labels unlisted, losses {losses:?}, shift {:?}, trust iterations {} and {}, source means {:?}, mean training trust {mean_w:.4}, {}",
             view_name(v),
             model.pi0,
             model.shift,
             model.trust.iterations,
             model.trust.first_iterations,
-            model.trust.source
+            model.trust.source,
+            model.trust.summary()
         ));
         let mut info = json!({
             "round": r,
@@ -759,11 +832,11 @@ pub fn fit<P: Pass>(
     let (pi, shift) = shifts(pass, v, &model, &u.strata, &aggs);
     model.pi = pi;
     model.shift = shift;
-    let items = cells(pass, v, &model, &u.pool, &aggs, meta);
-    let (a, b): (Vec<Item>, Vec<Item>) = items.into_iter().unzip();
+    let cs = cells(pass, v, &model, &u.pool, &decoys, &aggs, meta);
     let prev = model.trust.rho.clone();
-    model.trust = trust::fit(&a, &prev, meta, SOURCES.len());
-    trust::fit_first(&mut model.trust, &b);
+    model.trust = trust::fit(&cs.items, &cs.decoys, &prev, meta, SOURCES.len());
+    trust::fit_first(&mut model.trust, &cs.first, &cs.first_decoys);
+    drop(cs);
     say(&format!(
         "{} calibrated: temperature {t:.4}, objective {before:.5} -> {after:.5} over {} units, shift {:?}, source means {:?}",
         view_name(v),
@@ -869,8 +942,9 @@ pub fn evaluate<P: Pass>(
                 let s = stratum(m, true);
                 let b = pass.build(i, v, Inputs::plain(aggs));
                 let p = theta(pass, v, model, &b, Some(s), &mut w);
-                let (ev, o) = evidence(&b, &p, &label);
-                let trust = model.trust.w(m.own, trust::cell(ev, o));
+                let (ev, _) = evidence(&b, &p, &label);
+                let (st, o) = statistic(&b, &p, &label);
+                let trust = model.trust.w(m.own, trust::cell(st, o));
                 let (top, p_top) = top_of(&p);
                 let correct = top < b.k() && label.iter().any(|x| x.0 == b.opts[top]);
                 e.weighted.add(&keys, p_top, correct, ev, trust);
@@ -1028,7 +1102,8 @@ mod tests {
     }
 
     #[test]
-    fn the_posterior_mixes_the_label_with_the_learned_trust_and_sums_to_one() {
+    fn the_posterior_mixes_the_label_with_the_learned_trust_and_the_trust_statistic_counts_only_listed_label_mass()
+     {
         let b = built(&[3, 5, 9]);
         let p = [0.25, 0.125, 0.125, 0.375, 0.125];
         let label = [(5, 0.5), (7, 0.5)];
@@ -1044,6 +1119,10 @@ mod tests {
         assert_eq!(star, 0.375);
         let (e, star) = evidence(&b, &p, &[(3, 1.0)]);
         assert_eq!((e, star), (0.25, 0.375));
+        let (e, star) = statistic(&b, &p, &label);
+        assert_eq!((e, star), (0.125, 0.375));
+        let (e, star) = statistic(&b, &p, &[(7, 1.0)]);
+        assert_eq!((e, star), (0.0, 0.375));
     }
 
     #[test]

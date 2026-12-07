@@ -1,8 +1,8 @@
 use crate::agg::{Agg, NO_KEY, NONE, OTHER, Reading, floor_into_other};
 use crate::align::{Coverage, FLOOR};
 use crate::fit::{
-    self, Built, CHECK, Fitted, Inputs, Model, Pass, SALT_CHECK, evidence, exclusion_counts,
-    listing, mixed, select, source_name, stratum, theta,
+    self, Built, CHECK, Fitted, Inputs, Model, Pass, SALT_CHECK, exclusion_counts, listing, mixed,
+    select, source_name, statistic, stratum, theta,
 };
 use crate::geo::{COLLOQUIAL, Gazetteer, HISTORIC, MAIN, PREFERRED, SHORT};
 use crate::io::{Log, write_json};
@@ -735,7 +735,7 @@ pub fn infer(
         let (b, d) = place.detail(i, v, Inputs::plain(aggs[v]));
         let pt = theta(place, v, model, &b, Some(s), &mut w);
         let tr = if labelled {
-            let (e, o) = evidence(&b, &pt, &label);
+            let (e, o) = statistic(&b, &pt, &label);
             model.trust.w(m.own, trust::cell(e, o))
         } else {
             0.0

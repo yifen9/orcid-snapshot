@@ -38,19 +38,17 @@ pub struct Trust {
     pub first_iterations: usize,
 }
 
-fn tables(items: &[Item], w: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn table(cells: impl Iterator<Item = (u16, f64)>) -> Vec<f64> {
     let mut a = vec![1.0f64; CELLS];
-    let mut b = vec![1.0f64; CELLS];
-    for (it, &x) in items.iter().zip(w) {
-        a[it.cell as usize] += x;
-        b[it.cell as usize] += 1.0 - x;
+    for (c, x) in cells {
+        a[c as usize] += x;
     }
-    let za: f64 = a.iter().sum();
-    let zb: f64 = b.iter().sum();
-    (
-        a.into_iter().map(|x| x / za).collect(),
-        b.into_iter().map(|x| x / zb).collect(),
-    )
+    let z: f64 = a.iter().sum();
+    a.into_iter().map(|x| x / z).collect()
+}
+
+pub fn null(decoys: &[u16]) -> Vec<f64> {
+    table(decoys.iter().map(|&c| (c, 1.0)))
 }
 
 pub fn posterior(rho: f64, f1: f64, f0: f64) -> f64 {
@@ -115,10 +113,21 @@ fn change(a: &[f64], b: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-pub fn fit(items: &[Item], start: &[f64], meta: &[(u8, u32)], sources: usize) -> Trust {
+pub fn fit(
+    items: &[Item],
+    decoys: &[u16],
+    start: &[f64],
+    meta: &[(u8, u32)],
+    sources: usize,
+) -> Trust {
     let owns = start.len();
+    let mut n = vec![0u32; owns];
+    for i in items {
+        n[i.own as usize] += 1;
+    }
+    let f0 = null(decoys);
     let mut w: Vec<f64> = items.iter().map(|it| start[it.own as usize]).collect();
-    let (mut f1, mut f0) = tables(items, &w);
+    let mut f1 = table(items.iter().zip(&w).map(|(i, &x)| (i.cell, x)));
     let (mut rho, mut mean) = shrink(items, &w, owns, sources);
     let mut iterations = 0;
     for it in 0..ITERATIONS {
@@ -127,23 +136,15 @@ pub fn fit(items: &[Item], start: &[f64], meta: &[(u8, u32)], sources: usize) ->
             let c = i.cell as usize;
             *x = posterior(rho[i.own as usize], f1[c], f0[c]);
         }
-        let (a, b) = tables(items, &w);
+        let a = table(items.iter().zip(&w).map(|(i, &x)| (i.cell, x)));
         let (r, m) = shrink(items, &w, owns, sources);
-        let delta = change(&a, &f1)
-            .max(change(&b, &f0))
-            .max(change(&r, &rho))
-            .max(change(&m, &mean));
+        let delta = change(&a, &f1).max(change(&r, &rho)).max(change(&m, &mean));
         f1 = a;
-        f0 = b;
         rho = r;
         mean = m;
         if delta < TOLERANCE {
             break;
         }
-    }
-    let mut n = vec![0u32; owns];
-    for i in items {
-        n[i.own as usize] += 1;
     }
     fill_missing(&mut rho, meta, &mean, &n);
     Trust {
@@ -159,9 +160,10 @@ pub fn fit(items: &[Item], start: &[f64], meta: &[(u8, u32)], sources: usize) ->
     }
 }
 
-pub fn fit_first(t: &mut Trust, items: &[Item]) {
+pub fn fit_first(t: &mut Trust, items: &[Item], decoys: &[u16]) {
+    let g0 = null(decoys);
     let mut w: Vec<f64> = items.iter().map(|it| t.rho[it.own as usize]).collect();
-    let (mut g1, mut g0) = tables(items, &w);
+    let mut g1 = table(items.iter().zip(&w).map(|(i, &x)| (i.cell, x)));
     let mut iterations = 0;
     for it in 0..ITERATIONS {
         iterations = it + 1;
@@ -169,10 +171,9 @@ pub fn fit_first(t: &mut Trust, items: &[Item]) {
             let c = i.cell as usize;
             *x = posterior(t.rho[i.own as usize], g1[c], g0[c]);
         }
-        let (a, b) = tables(items, &w);
-        let delta = change(&a, &g1).max(change(&b, &g0));
+        let a = table(items.iter().zip(&w).map(|(i, &x)| (i.cell, x)));
+        let delta = change(&a, &g1);
         g1 = a;
-        g0 = b;
         if delta < TOLERANCE {
             break;
         }
@@ -221,6 +222,22 @@ impl Trust {
         }
         let c = cell as usize;
         posterior(self.rho[own as usize], self.g1[c], self.g0[c])
+    }
+
+    pub fn summary(&self) -> String {
+        let by_e = |t: &[f64]| -> Vec<f64> {
+            if t.is_empty() {
+                return Vec::new();
+            }
+            (0..BINS)
+                .map(|e| t[e * BINS..(e + 1) * BINS].iter().sum::<f64>())
+                .collect()
+        };
+        format!(
+            "f1 by e-bin {:.4?}, f0 by e-bin {:.4?}",
+            by_e(&self.f1),
+            by_e(&self.f0)
+        )
     }
 
     pub fn json(&self) -> Value {
@@ -300,8 +317,11 @@ mod tests {
         for (s, c) in start.iter_mut().zip(&count) {
             *s = (*s + 1.0) / (c + 2.0);
         }
-        let a = fit(&items, &start, &meta, 2);
-        let b = fit(&items, &start, &meta, 2);
+        let decoys: Vec<u16> = (0..4096u64)
+            .map(|j| cell(f64::from(uniform(9, j)) / 256.0, 0.75))
+            .collect();
+        let a = fit(&items, &decoys, &start, &meta, 2);
+        let b = fit(&items, &decoys, &start, &meta, 2);
         assert_eq!(a.rho, b.rho);
         assert_eq!(a.f1, b.f1);
         for (k, (r, t)) in a.rho.iter().zip(&truth).enumerate().skip(1) {
@@ -312,6 +332,54 @@ mod tests {
         assert!(a.w(2, right) > 0.99);
         assert!(a.w(2, wrong) < 0.01);
         assert!(a.rho.iter().all(|&r| r <= CAP));
+    }
+
+    #[test]
+    fn right_label_rates_are_recovered_against_the_decoy_channel_when_channels_overlap() {
+        let rates = [0.125, 0.5, 0.875, 1.0];
+        let f1 = [0.5, 0.25, 0.0, 0.25];
+        let f0 = [0.0, 0.25, 0.5, 0.25];
+        let draw = |f: &[f64; 4], u: f64| -> u16 {
+            let mut acc = 0.0;
+            for (c, &x) in f.iter().enumerate() {
+                acc += x;
+                if u < acc {
+                    return c as u16;
+                }
+            }
+            3
+        };
+        let mut items = Vec::new();
+        let mut truth = vec![0.0];
+        for k in 0..32usize {
+            let r = rates[k % 4];
+            let mut hits = 0.0;
+            for j in 0..1024u64 {
+                let key = (k as u64) << 16 | j;
+                let right = f64::from(uniform(5, key)) < r;
+                hits += f64::from(u8::from(right));
+                let u = f64::from(uniform(6, key));
+                items.push(Item {
+                    own: k as u32 + 1,
+                    source: 0,
+                    cell: if right { draw(&f1, u) } else { draw(&f0, u) },
+                });
+            }
+            truth.push(hits / 1024.0);
+        }
+        let meta: Vec<(u8, u32)> = (0..truth.len())
+            .map(|k| if k == 0 { (u8::MAX, 0) } else { (0, k as u32) })
+            .collect();
+        let decoys: Vec<u16> = (0..8192u64)
+            .map(|j| draw(&f0, f64::from(uniform(7, j))))
+            .collect();
+        let start = vec![0.875f64; truth.len()];
+        let t = fit(&items, &decoys, &start, &meta, 1);
+        for (k, (r, x)) in t.rho.iter().zip(&truth).enumerate().skip(1) {
+            assert!((r - x).abs() < 0.0625, "{k}: {r} vs {x}");
+        }
+        assert!(t.f1[2] < 0.01, "{:?}", &t.f1[..4]);
+        assert!(t.iterations < ITERATIONS);
     }
 
     #[test]
