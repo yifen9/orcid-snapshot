@@ -221,18 +221,22 @@ impl Groups {
     }
 }
 
-pub fn em_prior(p_none: &[f64], prior: f64) -> (f64, f64) {
+pub fn em_prior(items: &[(f64, f64)], prior: f64) -> (f64, f64) {
     const EDGE: f64 = 1.0 / 4_294_967_296.0;
     let prior = prior.clamp(EDGE, 1.0 - EDGE);
+    let total: f64 = items.iter().map(|x| x.1).sum();
+    if total <= 0.0 {
+        return (prior, 0.0);
+    }
     let mut pi = prior;
     for _ in 0..256 {
         let a = pi / prior;
         let b = (1.0 - pi) / (1.0 - prior);
         let mut sum = 0.0;
-        for &p in p_none {
-            sum += p * a / (p * a + (1.0 - p) * b);
+        for &(p, w) in items {
+            sum += w * p * a / (p * a + (1.0 - p) * b);
         }
-        let next = (sum / p_none.len().max(1) as f64).clamp(EDGE, 1.0 - EDGE);
+        let next = (sum / total).clamp(EDGE, 1.0 - EDGE);
         if (next - pi).abs() < EDGE {
             pi = next;
             break;
@@ -248,7 +252,7 @@ mod tests {
 
     #[test]
     fn prior_shift_moves_towards_the_observed_rate() {
-        let p = vec![0.9; 64];
+        let p = vec![(0.9, 1.0); 64];
         let (pi, shift) = em_prior(&p, 0.125);
         assert!(pi > 0.5);
         assert!(shift > 0.0);

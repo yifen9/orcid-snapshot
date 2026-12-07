@@ -722,7 +722,7 @@ pub fn infer(
     }
     let label = place.label(i);
     let labelled = !label.is_empty();
-    let s = stratum(m, labelled);
+    let s = stratum(m);
     let mut w = Work::default();
     let mut out = Out {
         eligible: labelled,

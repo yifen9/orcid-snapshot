@@ -15,7 +15,7 @@ pub const PER_ID: usize = 1 << 8;
 pub const STRATUM: usize = 1 << 16;
 pub const KNOCK: u64 = 8;
 pub const DROP: u64 = 2;
-pub const STRATA: usize = 2 * GROUPS;
+pub const STRATA: usize = GROUPS;
 pub const SEED: u64 = 1 << 32;
 pub const CHUNK: usize = 1 << 20;
 pub const CHECK: usize = 1 << 10;
@@ -103,8 +103,8 @@ pub fn masked_id(m: &Mention, label: &[(u32, f64)]) -> u32 {
     if label.is_empty() { 0 } else { m.own }
 }
 
-pub fn stratum(m: &Mention, labelled: bool) -> usize {
-    m.group() + GROUPS * usize::from(labelled)
+pub fn stratum(m: &Mention) -> usize {
+    m.group()
 }
 
 pub fn theta<P: Pass>(
@@ -341,7 +341,7 @@ pub fn units<P: Pass>(pass: &P) -> Units {
             .into_par_iter()
             .filter(|&i| {
                 let m = &rows[i];
-                pass.active(i) && !excluded(m.orcid) && stratum(m, labelled[i]) == s
+                pass.active(i) && !excluded(m.orcid) && stratum(m) == s
             })
             .map(|i| (key_hash(&rows[i], SALT_PRIOR), i as u32))
             .collect();
@@ -418,7 +418,7 @@ fn cells<P: Pass>(
                     let i = i as usize;
                     let m = &rows[i];
                     let label = pass.label(i);
-                    let s = stratum(m, true);
+                    let s = stratum(m);
                     let b = pass.build(i, v, Inputs::plain(aggs));
                     let p = theta(pass, v, model, &b, Some(s), &mut w);
                     let (e, o) = statistic(&b, &p, &label);
@@ -480,8 +480,18 @@ pub fn trust_of<P: Pass>(
         return 0.0;
     }
     let b = pass.build(i, v, Inputs::plain(aggs));
-    let p = theta(pass, v, model, &b, Some(stratum(m, true)), w);
-    let (e, o) = statistic(&b, &p, &label);
+    let p = theta(pass, v, model, &b, Some(stratum(m)), w);
+    label_trust(model, m, &b, &p, &label)
+}
+
+pub fn label_trust<H, R>(
+    model: &Model,
+    m: &Mention,
+    b: &Built<H, R>,
+    p: &[f64],
+    label: &[(u32, f64)],
+) -> f64 {
+    let (e, o) = statistic(b, p, label);
     model.trust.w(m.own, trust::cell(e, o))
 }
 
@@ -607,25 +617,39 @@ fn shifts<P: Pass>(
         if list.is_empty() {
             continue;
         }
-        let p: Vec<f64> = list
+        let items: Vec<(f64, Option<f64>)> = list
             .par_chunks(1 << 10)
             .flat_map_iter(|chunk| {
                 let mut w = Work::default();
                 chunk
                     .iter()
                     .map(|&i| {
-                        let b = pass.build(i as usize, v, Inputs::plain(aggs));
-                        let _ = &rows[i as usize];
-                        theta(pass, v, model, &b, None, &mut w)[b.k()]
+                        let i = i as usize;
+                        let b = pass.build(i, v, Inputs::plain(aggs));
+                        let p = theta(pass, v, model, &b, None, &mut w)[b.k()];
+                        let label = pass.label(i);
+                        if label.is_empty() {
+                            return (p, None);
+                        }
+                        let pt = theta(pass, v, model, &b, Some(s), &mut w);
+                        (p, Some(label_trust(model, &rows[i], &b, &pt, &label)))
                     })
-                    .collect::<Vec<f64>>()
+                    .collect::<Vec<(f64, Option<f64>)>>()
             })
             .collect();
-        let (a, b) = logit::em_prior(&p, model.pi0);
+        let (a, b) = offset(&items, model.pi0);
         pi[s] = a;
         shift[s] = b;
     }
     (pi, shift)
+}
+
+pub fn offset(items: &[(f64, Option<f64>)], prior: f64) -> (f64, f64) {
+    let weighted: Vec<(f64, f64)> = items
+        .iter()
+        .map(|&(p, w)| (p, 1.0 - w.unwrap_or(0.0)))
+        .collect();
+    logit::em_prior(&weighted, prior)
 }
 
 fn posts<P: Pass>(pass: &P, v: usize, model: &Model) -> Result<Posts> {
@@ -636,7 +660,7 @@ fn posts<P: Pass>(pass: &P, v: usize, model: &Model) -> Result<Posts> {
             return Vec::new();
         }
         let label = pass.label(i);
-        let s = stratum(m, !label.is_empty());
+        let s = stratum(m);
         let b = pass.build(i, v, Inputs::plain(&[]));
         let p = theta(pass, v, model, &b, Some(s), w);
         let w1 = if label.is_empty() {
@@ -847,17 +871,9 @@ pub fn fit<P: Pass>(
     let strata: serde_json::Map<String, Value> = (0..STRATA)
         .map(|s| {
             (
-                format!(
-                    "{}{}",
-                    Mention::group_name(s % GROUPS),
-                    if s >= GROUPS {
-                        "/labelled"
-                    } else {
-                        "/unlabelled"
-                    }
-                ),
+                Mention::group_name(s),
                 json!({
-                    "none_share": model.pi[s],
+                    "none_share_label_wrong_or_absent": model.pi[s],
                     "logit_shift": model.shift[s],
                     "sample": u.strata[s].len(),
                     "pool": u.strata_pool[s],
@@ -939,12 +955,11 @@ pub fn evaluate<P: Pass>(
                 let m = &rows[i];
                 let label = pass.label(i);
                 let keys = metric_keys(m);
-                let s = stratum(m, true);
+                let s = stratum(m);
                 let b = pass.build(i, v, Inputs::plain(aggs));
                 let p = theta(pass, v, model, &b, Some(s), &mut w);
                 let (ev, _) = evidence(&b, &p, &label);
-                let (st, o) = statistic(&b, &p, &label);
-                let trust = model.trust.w(m.own, trust::cell(st, o));
+                let trust = label_trust(model, m, &b, &p, &label);
                 let (top, p_top) = top_of(&p);
                 let correct = top < b.k() && label.iter().any(|x| x.0 == b.opts[top]);
                 e.weighted.add(&keys, p_top, correct, ev, trust);
@@ -1161,5 +1176,146 @@ mod tests {
         let other = 1.0 - listed - out[32];
         let unlisted: f64 = (16..32).filter(|&j| j != 30).map(|j| out[j]).sum::<f64>() + out[33];
         assert!((other - unlisted).abs() < 1e-12);
+    }
+
+    struct Toy {
+        items: Vec<Item>,
+        decoys: Vec<u16>,
+        meta: Vec<(u8, u32)>,
+        cells: Vec<(u32, u16, f64)>,
+    }
+
+    const CORRECT: u32 = 32;
+    const NEARBY: u32 = CORRECT + 1;
+    const UNLISTED: u32 = CORRECT + 2;
+
+    type Unit = (Built<(), ()>, Vec<f64>, Vec<(u32, f64)>);
+
+    fn unit(own: u32, j: u32) -> Unit {
+        if own == NEARBY {
+            return (
+                built(&[300, 301]),
+                vec![0.875, 0.0625, 0.03125, 0.03125],
+                vec![(301, 1.0)],
+            );
+        }
+        if own == UNLISTED {
+            return (
+                built(&[400, 401]),
+                vec![0.75, 0.125, 0.0625, 0.0625],
+                vec![(999, 1.0)],
+            );
+        }
+        let p = if j.is_multiple_of(16) {
+            vec![0.25, 0.5, 0.125, 0.125]
+        } else {
+            vec![0.75, 0.125, 0.0625, 0.0625]
+        };
+        (built(&[100 + own, 200 + own]), p, vec![(100 + own, 1.0)])
+    }
+
+    fn toy() -> Toy {
+        let mut items = Vec::new();
+        let mut decoys = Vec::new();
+        let mut cells = Vec::new();
+        for own in 1..=UNLISTED {
+            for j in 0..64 {
+                let (b, p, label) = unit(own, j);
+                let (e, o) = statistic(&b, &p, &label);
+                let c = trust::cell(e, o);
+                let next = own % UNLISTED + 1;
+                let (_, _, decoy) = unit(next, j);
+                let (de, dout) = statistic(&b, &p, &decoy);
+                items.push(Item {
+                    own,
+                    source: 0,
+                    cell: c,
+                });
+                decoys.push(trust::cell(de, dout));
+                cells.push((own, c, e));
+            }
+        }
+        let meta: Vec<(u8, u32)> = (0..=UNLISTED)
+            .map(|k| if k == 0 { (u8::MAX, 0) } else { (0, k) })
+            .collect();
+        Toy {
+            items,
+            decoys,
+            meta,
+            cells,
+        }
+    }
+
+    fn fitted(t: &Toy) -> Trust {
+        let start = vec![0.875f64; t.meta.len()];
+        trust::fit(&t.items, &t.decoys, &start, &t.meta, 1)
+    }
+
+    #[test]
+    fn a_nearby_wrong_id_listed_with_small_mass_next_to_a_strong_sibling_gets_low_trust_while_a_correct_id_on_the_id_blind_top_keeps_high_trust()
+     {
+        let t = toy();
+        let tr = fitted(&t);
+        let nearby: Vec<&(u32, u16, f64)> = t.cells.iter().filter(|c| c.0 == NEARBY).collect();
+        assert!(nearby.iter().all(|c| c.2 > 0.0 && c.1 == 0));
+        for c in &nearby {
+            assert!(tr.w(c.0, c.1) < 0.125, "{}", tr.w(c.0, c.1));
+        }
+        assert!(tr.rho[NEARBY as usize] < 0.125);
+        let top: Vec<&(u32, u16, f64)> = t
+            .cells
+            .iter()
+            .filter(|c| c.0 <= CORRECT && c.1 == 1)
+            .collect();
+        assert!(!top.is_empty());
+        for c in top {
+            assert!(tr.w(c.0, c.1) > 0.875, "{}", tr.w(c.0, c.1));
+        }
+        assert!(tr.rho[1] > 0.875);
+        let again = fitted(&t);
+        assert_eq!(tr.rho, again.rho);
+        assert_eq!(tr.f1, again.f1);
+    }
+
+    #[test]
+    fn an_id_whose_record_is_never_listed_stays_untrusted() {
+        let t = toy();
+        let tr = fitted(&t);
+        let unlisted: Vec<&(u32, u16, f64)> = t.cells.iter().filter(|c| c.0 == UNLISTED).collect();
+        assert!(unlisted.iter().all(|c| c.2 == 0.0 && c.1 == 0));
+        for c in unlisted {
+            assert!(tr.w(c.0, c.1) < 0.125, "{}", tr.w(c.0, c.1));
+        }
+        assert!(tr.rho[UNLISTED as usize] < 0.125);
+    }
+
+    #[test]
+    fn the_none_offset_has_no_boundary_solution_on_a_group_whose_labelled_mentions_are_never_none()
+    {
+        let prior = 0.125;
+        let mut items: Vec<(f64, Option<f64>)> = Vec::new();
+        for j in 0..1024u32 {
+            items.push((if j.is_multiple_of(2) { 0.25 } else { 0.0625 }, None));
+            items.push((1.0 / 1024.0, Some(1.0 - 1.0 / 64.0)));
+        }
+        let labelled_layer: Vec<(f64, f64)> = items
+            .iter()
+            .filter(|x| x.1.is_some())
+            .map(|x| (x.0, 1.0))
+            .collect();
+        let (old_pi, old_shift) = logit::em_prior(&labelled_layer, prior);
+        assert!(
+            old_pi < 1.0 / 65536.0 && old_shift < -16.0,
+            "{old_pi} {old_shift}"
+        );
+        let (pi, shift) = offset(&items, prior);
+        assert!(pi > 1.0 / 16.0 && pi < 15.0 / 16.0, "{pi}");
+        assert!(shift > -4.0 && shift < 4.0, "{shift}");
+        let unlabelled: Vec<(f64, Option<f64>)> =
+            items.iter().copied().filter(|x| x.1.is_none()).collect();
+        let (alone, _) = offset(&unlabelled, prior);
+        assert!((pi - alone).abs() < 0.125, "{pi} {alone}");
+        let (same, _) = offset(&items, prior);
+        assert_eq!(same, pi);
     }
 }

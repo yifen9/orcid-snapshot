@@ -413,7 +413,7 @@ struct Cands {
     without_mention: u64,
 }
 
-type CandRow = (u32, u8, u32, f32, f32);
+type CandRow = (u32, u32, f32, f32);
 
 fn load_cands(path: &Path, ms: &mut [M]) -> Result<Cands> {
     let mut names: Vec<String> = Vec::new();
@@ -423,20 +423,11 @@ fn load_cands(path: &Path, ms: &mut [M]) -> Result<Cands> {
     let mut without = 0u64;
     scan(
         path,
-        &[
-            "orcid",
-            "put_code",
-            "table",
-            "rank",
-            "ror",
-            "p",
-            "p_internal",
-        ],
+        &["orcid", "put_code", "table", "ror", "p", "p_internal"],
         |b| {
             let orcid = texts(b, "orcid")?;
             let put = values::<UInt64Type>(b, "put_code")?;
             let table = texts(b, "table")?;
-            let rank = values::<UInt8Type>(b, "rank")?;
             let ror = texts(b, "ror")?;
             let p = values::<Float32Type>(b, "p")?;
             let pi = values::<Float32Type>(b, "p_internal")?;
@@ -473,11 +464,25 @@ fn load_cands(path: &Path, ms: &mut [M]) -> Result<Cands> {
                         id
                     }
                 };
-                rows.push((k as u32, rank.value(r), id, pr, pir));
+                let kept = |x: f32| if x >= OMIT { x } else { 0.0 };
+                rows.push((k as u32, id, kept(pr), kept(pir)));
             }
             Ok(())
         },
     )?;
+    let mut order: Vec<u32> = (0..names.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| names[a as usize].cmp(&names[b as usize]));
+    let mut canonical = vec![0u32; names.len()];
+    for (j, &id) in order.iter().enumerate() {
+        canonical[id as usize] = j as u32;
+    }
+    let names: Vec<String> = order
+        .iter()
+        .map(|&id| std::mem::take(&mut names[id as usize]))
+        .collect();
+    for r in rows.iter_mut() {
+        r.1 = canonical[r.1 as usize];
+    }
     rows.par_sort_unstable_by_key(|r| (r.0, r.1));
     let mut c = Cands {
         ror: Vec::with_capacity(rows.len()),
@@ -494,9 +499,9 @@ fn load_cands(path: &Path, ms: &mut [M]) -> Result<Cands> {
             m.org = k as u32;
         }
         m.norg += 1;
-        c.ror.push(r.2);
-        c.p.push(r.3);
-        c.pi.push(r.4);
+        c.ror.push(r.1);
+        c.p.push(r.2);
+        c.pi.push(r.3);
     }
     Ok(c)
 }
@@ -2338,7 +2343,7 @@ pub fn run(options: &Options) -> Result<()> {
         "works": "theta_works is the mean of the person's per-year topic weights from the DOI-linked union over the active years inside the window; n_eff counts those years and works counts the union works in the window",
         "labels": format!("for each canonical department form, role form within its section and organisation, the per-fold sum of theta_works over labelled mentions of non-held-out persons; an organisation label is weighted by the org model's candidate probability p; each label keeps its {LABEL_TOPICS} heaviest topics per fold and the rest of its mass follows the prior"),
         "neighbours": "a form's neighbour source pools the labels of its 16 embedding neighbours, each weighted by its cosine",
-        "organisation": "the mention's own organisation evidence is the org model's internal candidate distribution p_internal, so it never depends on the person's OpenAlex works",
+        "organisation": "the mention's own organisation evidence is the org model's internal candidate distribution p_internal, so it never depends on the person's OpenAlex works; organisation rows are read in ROR id order and each model's masses below 2^-16 count as 0, so neither the full model's values on the mention's own rows nor the file's row order reach its internal outputs",
         "text": format!("theta_text mixes the department, department neighbour, role, role neighbour and organisation label distributions, the prior and a uniform distribution; mixture weights are a softmax of linear functions of each source's log labelled count and cosine or link mass, fitted by minimising cross-entropy against theta_works with L-BFGS for at most {ITERATIONS} iterations; text_fit.stopped_by names the gradient or improvement tolerance, a failed line search or the cap"),
         "full": "full = (kappa * theta_text + n_eff * theta_works) / (kappa + n_eff); kappa minimises the cross-entropy of one half of a training mention's active years given the other half",
         "internal": "internal = theta_text; it uses only other persons' works, through models, labels and priors that never include the person's fold",
@@ -2654,7 +2659,39 @@ mod tests {
         persons: Vec<(String, usize, bool)>,
     }
 
-    fn fixture(root: &Path, swap_held_out: bool) -> Result<Fixture> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Org {
+        One,
+        Four,
+        Reversed,
+        HeldOutFull,
+    }
+
+    fn org_rows(kind: usize, org: Org, held_out: bool) -> Vec<(&'static str, f32, f32)> {
+        let (own, other) = if kind == 0 {
+            ("r0", "r1")
+        } else {
+            ("r1", "r0")
+        };
+        if org == Org::One {
+            return vec![(own, 1.0, 0.75)];
+        }
+        let mut rows: Vec<(&'static str, f32, f32)> = vec![
+            (own, 0.5, 0.6),
+            (other, 0.3, 0.3),
+            ("r2", 0.15, 0.1),
+            ("r3", 0.05, 1.0 / 1_048_576.0),
+        ];
+        if org == Org::HeldOutFull && held_out {
+            for (r, p) in rows.iter_mut().zip([0.05, 0.15, 0.3, 0.0]) {
+                r.1 = p;
+            }
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        rows
+    }
+
+    fn fixture(root: &Path, swap_held_out: bool, org: Org) -> Result<Fixture> {
         let mut held = Vec::new();
         let mut rest = Vec::new();
         for k in 0..65536 {
@@ -2740,6 +2777,9 @@ mod tests {
         let mut c_orcid = Vec::new();
         let mut c_put = Vec::new();
         let mut c_ror = Vec::new();
+        let mut c_rank = Vec::new();
+        let mut c_p = Vec::new();
+        let mut c_pi = Vec::new();
         let mut y_orcid = Vec::new();
         let mut y_year = Vec::new();
         let mut y_topic = Vec::new();
@@ -2760,9 +2800,15 @@ mod tests {
             a_role.push(Some("Professor"));
             a_start.push(Some(2009u16));
             a_end.push(None);
-            c_orcid.push(o.clone());
-            c_put.push(put);
-            c_ror.push(if *kind == 0 { "r0" } else { "r1" });
+            let held_out = holdout(encode(o).unwrap_or_default());
+            for (r, (ror, p, pi)) in org_rows(*kind, org, held_out).into_iter().enumerate() {
+                c_orcid.push(o.clone());
+                c_put.push(put);
+                c_ror.push(ror);
+                c_rank.push(r as u8 + 1);
+                c_p.push(p);
+                c_pi.push(pi);
+            }
             a_orcid.push(o.clone());
             a_section.push("education");
             a_put.push(put + 1);
@@ -2806,16 +2852,24 @@ mod tests {
             ],
         )?;
         let m = c_orcid.len();
+        if org == Org::Reversed {
+            c_orcid.reverse();
+            c_put.reverse();
+            c_ror.reverse();
+            c_rank.reverse();
+            c_p.reverse();
+            c_pi.reverse();
+        }
         write(
             &root.join("org").join("org_candidates.parquet"),
             vec![
                 strs("orcid", &c_orcid),
                 u64s("put_code", c_put),
                 strs("table", vec!["affiliations"; m]),
-                u8s("rank", vec![1; m]),
+                u8s("rank", c_rank),
                 strs("ror", c_ror),
-                f32s("p", vec![1.0; m]),
-                f32s("p_internal", vec![0.75; m]),
+                f32s("p", c_p),
+                f32s("p_internal", c_pi),
             ],
         )?;
         write(
@@ -2955,7 +3009,7 @@ mod tests {
     {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let fx = fixture(root, false)?;
+        let fx = fixture(root, false, Org::One)?;
         run(&options(root, "out", None))?;
         let out = root.join("out");
         assert!(!out.join(".spill").exists());
@@ -3036,7 +3090,7 @@ mod tests {
         assert_eq!(ia, ib);
 
         let swapped = tempfile::tempdir()?;
-        fixture(swapped.path(), true)?;
+        fixture(swapped.path(), true, Org::One)?;
         run(&options(swapped.path(), "out", None))?;
         let ss = mentions(&swapped.path().join("out"))?;
         for (a, b) in ms.iter().zip(&ss) {
@@ -3047,6 +3101,63 @@ mod tests {
         let held: Vec<_> = ms.iter().zip(&ss).filter(|(a, _)| a.4 && a.2 > 0).collect();
         assert!(!held.is_empty());
         assert!(held.iter().any(|(a, b)| a.5 != b.5));
+        Ok(())
+    }
+    type Internal = (
+        Vec<(String, u64, Vec<f32>)>,
+        Vec<(String, u64, Option<u16>, f32)>,
+    );
+
+    fn internal_outputs(dir: &Path) -> Result<Internal> {
+        let ms: Vec<(String, u64, Vec<f32>)> = mentions(dir)?
+            .into_iter()
+            .map(|m| (m.0, m.1, m.6))
+            .collect();
+        let mut cs: Vec<(String, u64, Option<u16>, f32)> = candidates(dir)?
+            .into_iter()
+            .filter(|c| c.5 > 0.0 || c.3.is_none())
+            .map(|c| (c.0, c.1, c.3, c.5))
+            .collect();
+        cs.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+        Ok((ms, cs))
+    }
+
+    #[test]
+    fn internal_topic_outputs_are_bit_identical_under_a_permutation_of_organisation_rows_and_a_change_of_the_full_model_values()
+    -> Result<()> {
+        let mut seen: Vec<Internal> = Vec::new();
+        for org in [Org::Four, Org::Reversed, Org::HeldOutFull] {
+            let dir = tempfile::tempdir()?;
+            let fx = fixture(dir.path(), false, org)?;
+            assert!(
+                fx.persons
+                    .iter()
+                    .any(|p| holdout(encode(&p.0).unwrap_or_default()))
+            );
+            run(&options(dir.path(), "out", None))?;
+            seen.push(internal_outputs(&dir.path().join("out"))?);
+        }
+        assert!(!seen[0].0.is_empty() && !seen[0].1.is_empty());
+        assert!(
+            seen[0]
+                .0
+                .iter()
+                .all(|m| (m.2.iter().sum::<f32>() - 1.0).abs() < 1e-5)
+        );
+        for other in &seen[1..] {
+            assert_eq!(other.0.len(), seen[0].0.len());
+            for (a, b) in seen[0].0.iter().zip(&other.0) {
+                assert_eq!(a.0, b.0);
+                assert_eq!(a.1, b.1);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                assert_eq!(bits(&a.2), bits(&b.2), "{a:?} {b:?}");
+            }
+            assert_eq!(other.1.len(), seen[0].1.len());
+            for (a, b) in seen[0].1.iter().zip(&other.1) {
+                assert_eq!((&a.0, a.1, a.2), (&b.0, b.1, b.2));
+                assert_eq!(a.3.to_bits(), b.3.to_bits(), "{a:?} {b:?}");
+            }
+        }
         Ok(())
     }
 }

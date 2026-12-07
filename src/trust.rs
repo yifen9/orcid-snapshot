@@ -1,21 +1,13 @@
 use serde_json::{Value, json};
 
-pub const BINS: usize = 16;
-pub const CELLS: usize = BINS * BINS;
+pub const CELLS: usize = 2;
 pub const SHRINK: f64 = 4.0;
 pub const CAP: f64 = 1.0 - 1.0 / 65536.0;
 pub const ITERATIONS: usize = 1 << 8;
 pub const TOLERANCE: f64 = 1.0 / 4_294_967_296.0;
 
-pub fn bin(x: f64) -> usize {
-    if x <= 0.0 {
-        return 0;
-    }
-    (16 + x.log2().floor() as i64).clamp(0, BINS as i64 - 1) as usize
-}
-
 pub fn cell(e: f64, other: f64) -> u16 {
-    (bin(e) * BINS + bin(other)) as u16
+    u16::from(e > other)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,36 +217,24 @@ impl Trust {
     }
 
     pub fn summary(&self) -> String {
-        let by_e = |t: &[f64]| -> Vec<f64> {
-            if t.is_empty() {
-                return Vec::new();
-            }
-            (0..BINS)
-                .map(|e| t[e * BINS..(e + 1) * BINS].iter().sum::<f64>())
-                .collect()
-        };
+        let top = |t: &[f64]| t.get(1).copied().unwrap_or(0.0);
         format!(
-            "f1 by e-bin {:.4?}, f0 by e-bin {:.4?}",
-            by_e(&self.f1),
-            by_e(&self.f0)
+            "P(b = 1) right {:.4} decoy {:.4}, first order right {:.4} decoy {:.4}",
+            top(&self.f1),
+            top(&self.f0),
+            top(&self.g1),
+            top(&self.g0)
         )
     }
 
     pub fn json(&self) -> Value {
-        let grid = |t: &[f64]| -> Vec<Vec<f64>> {
-            if t.is_empty() {
-                return Vec::new();
-            }
-            (0..BINS)
-                .map(|e| t[e * BINS..(e + 1) * BINS].to_vec())
-                .collect()
-        };
+        let top = |t: &[f64]| t.get(1).copied();
         json!({
-            "cells": "rows bin(e), columns bin(e*), bin(x) = clamp(16 + floor(log2 x), 0, 15), x = 0 in bin 0",
-            "f1_right_label": grid(&self.f1),
-            "f0_wrong_label": grid(&self.f0),
-            "first_order_f1": grid(&self.g1),
-            "first_order_f0": grid(&self.g0),
+            "statistic": "b = 1 when the id-blind mass on the label's listed records exceeds every other option, none and other included",
+            "f1_right_label_b1": top(&self.f1),
+            "f0_decoy_label_b1": top(&self.f0),
+            "first_order_f1_b1": top(&self.g1),
+            "first_order_f0_b1": top(&self.g0),
             "source_means": self.source,
             "iterations": self.iterations,
             "first_order_iterations": self.first_iterations,
@@ -310,7 +290,7 @@ mod tests {
         let mut count = vec![0.0f64; owns];
         for it in &items {
             count[it.own as usize] += 1.0;
-            if usize::from(it.cell) / BINS >= BINS / 2 {
+            if it.cell == 1 {
                 start[it.own as usize] += 1.0;
             }
         }
@@ -335,60 +315,59 @@ mod tests {
     }
 
     #[test]
-    fn right_label_rates_are_recovered_against_the_decoy_channel_when_channels_overlap() {
+    fn the_rate_of_top_labels_per_id_is_recovered_against_the_decoy_channel_when_channels_overlap()
+    {
         let rates = [0.125, 0.5, 0.875, 1.0];
-        let f1 = [0.5, 0.25, 0.0, 0.25];
-        let f0 = [0.0, 0.25, 0.5, 0.25];
-        let draw = |f: &[f64; 4], u: f64| -> u16 {
-            let mut acc = 0.0;
-            for (c, &x) in f.iter().enumerate() {
-                acc += x;
-                if u < acc {
-                    return c as u16;
-                }
-            }
-            3
-        };
+        let f1 = 31.0 / 32.0;
+        let f0 = 1.0 / 32.0;
         let mut items = Vec::new();
         let mut truth = vec![0.0];
+        let mut top = vec![0.0];
         for k in 0..32usize {
             let r = rates[k % 4];
             let mut hits = 0.0;
+            let mut tops = 0.0;
             for j in 0..1024u64 {
                 let key = (k as u64) << 16 | j;
                 let right = f64::from(uniform(5, key)) < r;
                 hits += f64::from(u8::from(right));
                 let u = f64::from(uniform(6, key));
+                let rate = if right { f1 } else { f0 };
+                let b = u < rate;
+                tops += f64::from(u8::from(b));
                 items.push(Item {
                     own: k as u32 + 1,
                     source: 0,
-                    cell: if right { draw(&f1, u) } else { draw(&f0, u) },
+                    cell: u16::from(b),
                 });
             }
             truth.push(hits / 1024.0);
+            top.push(tops / 1024.0);
         }
         let meta: Vec<(u8, u32)> = (0..truth.len())
             .map(|k| if k == 0 { (u8::MAX, 0) } else { (0, k as u32) })
             .collect();
         let decoys: Vec<u16> = (0..8192u64)
-            .map(|j| draw(&f0, f64::from(uniform(7, j))))
+            .map(|j| u16::from(f64::from(uniform(7, j)) < f0))
             .collect();
         let start = vec![0.875f64; truth.len()];
         let t = fit(&items, &decoys, &start, &meta, 1);
-        for (k, (r, x)) in t.rho.iter().zip(&truth).enumerate().skip(1) {
-            assert!((r - x).abs() < 0.0625, "{k}: {r} vs {x}");
+        assert_eq!(t.f1.len(), CELLS);
+        for (k, ((r, x), q)) in t.rho.iter().zip(&truth).zip(&top).enumerate().skip(1) {
+            let fitted = t.f0[1] + r * (t.f1[1] - t.f0[1]);
+            assert!((fitted - q).abs() < 1.0 / 32.0, "{k}: {fitted} vs {q}");
+            assert!((r - x).abs() < 0.125, "{k}: {r} vs {x}");
         }
-        assert!(t.f1[2] < 0.01, "{:?}", &t.f1[..4]);
-        assert!(t.iterations < ITERATIONS);
+        assert!(t.f1[1] > 15.0 / 16.0);
+        assert!((t.f0[1] - f0).abs() < 1.0 / 128.0);
     }
 
     #[test]
-    fn bins_are_powers_of_two_with_zero_in_the_first() {
-        assert_eq!(bin(0.0), 0);
-        assert_eq!(bin(1.0), 15);
-        assert_eq!(bin(0.5), 15);
-        assert_eq!(bin(0.49), 14);
-        assert_eq!(bin(1.0 / 65536.0), 0);
-        assert_eq!(bin(1.0 / 32768.0), 1);
+    fn the_statistic_is_one_only_when_the_label_mass_beats_every_other_option() {
+        assert_eq!(cell(0.5, 0.25), 1);
+        assert_eq!(cell(0.25, 0.5), 0);
+        assert_eq!(cell(0.5, 0.5), 0);
+        assert_eq!(cell(0.0, 0.0), 0);
+        assert_eq!(cell(1.0 / 16.0, 0.75), 0);
     }
 }
