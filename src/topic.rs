@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const KEEP: usize = 16;
-const LABEL_TOPICS: usize = 256;
+const LABEL_TOPICS: usize = 1024;
 const PARTITIONS: usize = 64;
 const FOLDS: usize = 4;
 const ALL: u8 = 15;
@@ -31,6 +31,7 @@ const LAMBDA: f64 = 1.0 / 65536.0;
 const OMIT: f32 = 1.0 / 65536.0;
 const KAPPA_LOG2: f64 = 16.0;
 const GOLDEN_STEPS: usize = 64;
+const ITERATIONS: usize = 1024;
 const SLICE: usize = 1 << 12;
 const PROBES: usize = 4;
 const EXAMPLES: usize = 16;
@@ -1540,6 +1541,7 @@ struct Model {
     kappa: f64,
     loss: f64,
     iterations: usize,
+    stop: &'static str,
     samples: usize,
     kappa_loss: f64,
     kappa_samples: usize,
@@ -1614,7 +1616,7 @@ fn build_matrix(text: &Text, samples: &Samples, model: usize) -> Matrix {
 }
 
 fn fit_model(mx: &Matrix) -> Model {
-    let (w, loss, iterations) = minimise(DIM, |w| text_loss(mx, w));
+    let (w, loss, iterations, stop) = minimise(DIM, ITERATIONS, |w| text_loss(mx, w));
     let q = text_q(mx, &w);
     let (kappa, kappa_loss, kappa_samples) = fit_kappa(mx, &q);
     Model {
@@ -1622,6 +1624,7 @@ fn fit_model(mx: &Matrix) -> Model {
         kappa,
         loss,
         iterations,
+        stop,
         samples: mx.rows.len(),
         kappa_loss,
         kappa_samples,
@@ -1731,6 +1734,26 @@ impl Dist {
             self.put(t, v);
         }
     }
+}
+
+fn candidate_rows(
+    full: &[(u16, f64)],
+    internal: &[(u16, f64)],
+) -> (Vec<(u16, f64, f64)>, f64, f64) {
+    let mut rows: Vec<(u16, f64, f64)> = full.iter().map(|&(t, v)| (t, v, 0.0)).collect();
+    for &(t, v) in internal {
+        match rows.iter_mut().find(|r| r.0 == t) {
+            Some(r) => r.2 = v,
+            None => rows.push((t, 0.0, v)),
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(b.2.total_cmp(&a.2))
+            .then(a.0.cmp(&b.0))
+    });
+    let rest = |v: &[(u16, f64)]| 1.0 - v.iter().map(|x| x.1).sum::<f64>();
+    (rows, rest(full), rest(internal))
 }
 
 fn argmax(v: &[f64]) -> usize {
@@ -1917,26 +1940,12 @@ fn pass2(s: &Score2, c: &Chunk) -> Result<Out> {
             fi.clone()
         };
         let ti = text.top(prior, KEEP);
-        let mut topics: Vec<u16> = ti.iter().map(|x| x.0).collect();
-        if has {
-            topics.extend(full.top(prior, KEEP).iter().map(|x| x.0));
-        }
-        topics.sort_unstable();
-        topics.dedup();
-        let mut rows: Vec<(u16, f64, f64)> = topics
-            .into_iter()
-            .map(|tp| {
-                let vi = text.value(tp as usize, prior);
-                let vf = if has {
-                    full.value(tp as usize, prior)
-                } else {
-                    vi
-                };
-                (tp, vf, vi)
-            })
-            .collect();
-        let (sf, si) = rows.iter().fold((0.0, 0.0), |a, r| (a.0 + r.1, a.1 + r.2));
-        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let tf = if has {
+            full.top(prior, KEEP)
+        } else {
+            ti.clone()
+        };
+        let (rows, rf, ri) = candidate_rows(&tf, &ti);
         let k = out.orcid.len() as u32;
         for (r, &(tp, vf, vi)) in rows.iter().enumerate() {
             out.c_mention.push(k);
@@ -1948,8 +1957,8 @@ fn pass2(s: &Score2, c: &Chunk) -> Result<Out> {
         out.c_mention.push(k);
         out.c_rank.push(rows.len() as u8 + 1);
         out.c_topic.push(None);
-        out.c_p.push((1.0 - sf) as f32);
-        out.c_pi.push((1.0 - si) as f32);
+        out.c_p.push(rf as f32);
+        out.c_pi.push(ri as f32);
         out.orcid.push(decode(m.code));
         out.put.push((m.put != NO_PUT).then_some(m.put));
         out.section.push(SECTIONS[m.section as usize]);
@@ -2244,8 +2253,8 @@ pub fn run(options: &Options) -> Result<()> {
         let mx = build_matrix(&text, &samples, model);
         let fit = fit_model(&mx);
         log.line(&format!(
-            "model {model}: {} samples, loss {:.6}, {} iterations, kappa {:.6} from {} samples",
-            fit.samples, fit.loss, fit.iterations, fit.kappa, fit.kappa_samples
+            "model {model}: {} samples, loss {:.6}, {} iterations stopped by {}, kappa {:.6} from {} samples",
+            fit.samples, fit.loss, fit.iterations, fit.stop, fit.kappa, fit.kappa_samples
         ));
         models.push(fit);
     }
@@ -2304,7 +2313,7 @@ pub fn run(options: &Options) -> Result<()> {
                 "label_folds": if k < FOLDS { (0..FOLDS).filter(|&f| f != k).collect::<Vec<_>>() } else { (0..FOLDS).collect() },
                 "weights": names.iter().zip(&m.w).map(|(n, w)| (n.to_string(), json!(w))).collect::<serde_json::Map<_, _>>(),
                 "kappa": m.kappa,
-                "text_fit": {"samples": m.samples, "loss": m.loss, "iterations": m.iterations},
+                "text_fit": {"samples": m.samples, "loss": m.loss, "iterations": m.iterations, "stopped_by": m.stop},
                 "kappa_fit": {"samples": m.kappa_samples, "loss": m.kappa_loss},
             })
         })
@@ -2326,16 +2335,16 @@ pub fn run(options: &Options) -> Result<()> {
     let scheme = json!({
         "unit": "every affiliation mention in the seven sections; window from start to end year, an open end is the release year, a mention without a start year is undated and uses the person's whole record",
         "works": "theta_works is the mean of the person's per-year topic weights from the DOI-linked union over the active years inside the window; n_eff counts those years and works counts the union works in the window",
-        "labels": "for each canonical department form, role form within its section and organisation, the per-fold sum of theta_works over labelled mentions of non-held-out persons; an organisation label is weighted by the org model's candidate probability p; each label keeps its 256 heaviest topics per fold and the rest of its mass follows the prior",
+        "labels": format!("for each canonical department form, role form within its section and organisation, the per-fold sum of theta_works over labelled mentions of non-held-out persons; an organisation label is weighted by the org model's candidate probability p; each label keeps its {LABEL_TOPICS} heaviest topics per fold and the rest of its mass follows the prior"),
         "neighbours": "a form's neighbour source pools the labels of its 16 embedding neighbours, each weighted by its cosine",
         "organisation": "the mention's own organisation evidence is the org model's internal candidate distribution p_internal, so it never depends on the person's OpenAlex works",
-        "text": "theta_text mixes the department, department neighbour, role, role neighbour and organisation label distributions, the prior and a uniform distribution; mixture weights are a softmax of linear functions of each source's log labelled count and cosine or link mass, fitted by minimising cross-entropy against theta_works",
+        "text": format!("theta_text mixes the department, department neighbour, role, role neighbour and organisation label distributions, the prior and a uniform distribution; mixture weights are a softmax of linear functions of each source's log labelled count and cosine or link mass, fitted by minimising cross-entropy against theta_works with L-BFGS for at most {ITERATIONS} iterations; text_fit.stopped_by names the gradient or improvement tolerance, a failed line search or the cap"),
         "full": "full = (kappa * theta_text + n_eff * theta_works) / (kappa + n_eff); kappa minimises the cross-entropy of one half of a training mention's active years given the other half",
         "internal": "internal = theta_text; it uses only other persons' works, through models, labels and priors that never include the person's fold",
         "folds": "4 folds by splitmix64(orcid code) & 3; held-out persons have (splitmix64(orcid code) >> 8) & 15 == 0 and enter no label, prior, fit or kappa",
         "nesting": "the model scoring fold f is fitted on training mentions of folds g != f with labels and priors from folds other than f and g; the held-out model is fitted on all folds with labels from folds other than the sample's own and scores with all four folds",
         "sample": format!("training mentions with works whose key hash has its low {} bits zero", options.sample_shift),
-        "candidates": "topic_candidates holds the union of the 16 most probable topics under full and under internal, ranked by p, then one row with topic_id null carrying the remaining mass of each",
+        "candidates": format!("each model keeps its own {KEEP} most probable topics; topic_candidates holds the union ranked by p then p_internal, a topic outside a model's own {KEEP} has p 0 for that model, then one row with topic_id null carrying each model's own remaining mass, so the internal rows and residual never depend on the person's works"),
         "halves": "split-half metrics assign each active year to half a or b by a hash of (orcid, year)",
     });
     let label_json = json!({
@@ -2408,7 +2417,7 @@ pub fn run(options: &Options) -> Result<()> {
         "hide": options.hide,
     });
     let constants = json!({
-        "keep": KEEP, "label_topics": LABEL_TOPICS, "partitions": PARTITIONS,
+        "keep": KEEP, "label_topics": LABEL_TOPICS, "partitions": PARTITIONS, "iterations": ITERATIONS,
         "lambda": LAMBDA, "omit_candidates_below": OMIT, "kappa_log2_range": KAPPA_LOG2,
     });
     let field_list: Vec<Value> = meta
@@ -2552,6 +2561,87 @@ mod tests {
         }
         let (k_works, _, _) = fit_kappa(&mx, &[0.5; 8]);
         assert!(k_works < 1.0 / 1024.0, "{k_works}");
+    }
+
+    fn spread(d: &mut Dist, topics: std::ops::Range<u16>, mass: f64, t: usize) {
+        d.clear();
+        let z: f64 = topics.clone().map(|k| f64::from(k + 1)).sum();
+        for k in topics {
+            d.put(k, mass * f64::from(k + 1) / z);
+        }
+        d.beta = (1.0 - mass) / 2.0;
+        d.gamma = (1.0 - mass) / 2.0 / t as f64;
+    }
+
+    #[test]
+    fn each_model_lists_its_own_top_topics_and_the_internal_rows_ignore_full() {
+        let t = 64;
+        let prior = Prior {
+            p: vec![1.0 / t as f64; t],
+            field: vec![1.0],
+            sub: vec![1.0],
+            top: (0..KEEP as u16).collect(),
+        };
+        let mut internal = Dist::new(t);
+        spread(&mut internal, 32..56, 0.5, t);
+        let mut seen: Vec<(Vec<(u16, f32)>, f32)> = Vec::new();
+        for (topics, mass) in [(8..40, 0.75), (0..20, 0.875)] {
+            let mut full = Dist::new(t);
+            spread(&mut full, topics, mass, t);
+            let (rows, rf, ri) =
+                candidate_rows(&full.top(&prior, KEEP), &internal.top(&prior, KEEP));
+            assert!(rows.iter().any(|r| r.1 > 0.0 && r.2 == 0.0));
+            assert!(rows.iter().any(|r| r.1 == 0.0 && r.2 > 0.0));
+            assert!(
+                rows.windows(2)
+                    .all(|w| w[0].1 > w[1].1 || (w[0].1 == w[1].1 && w[0].2 >= w[1].2))
+            );
+            for (d, col, rest) in [(&full, 1, rf), (&internal, 2, ri)] {
+                let own: Vec<(u16, f64)> = rows
+                    .iter()
+                    .map(|r| (r.0, if col == 1 { r.1 } else { r.2 }))
+                    .filter(|r| r.1 > 0.0)
+                    .collect();
+                assert_eq!(own.len(), KEEP);
+                let outside: f64 = (0..t as u16)
+                    .filter(|k| own.iter().all(|r| r.0 != *k))
+                    .map(|k| d.value(k as usize, &prior))
+                    .sum();
+                assert!((rest - outside).abs() < 1e-12, "{rest} {outside}");
+                assert!((own.iter().map(|r| r.1).sum::<f64>() + rest - 1.0).abs() < 1e-12);
+            }
+            let mut mine: Vec<(u16, f32)> = rows
+                .iter()
+                .filter(|r| r.2 > 0.0)
+                .map(|r| (r.0, r.2 as f32))
+                .collect();
+            mine.sort_by_key(|r| r.0);
+            seen.push((mine, ri as f32));
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+
+    #[test]
+    fn the_minimiser_reports_whether_its_tolerance_or_its_cap_stopped_it() {
+        let bowl = |w: &[f64]| {
+            let f: f64 = w
+                .iter()
+                .enumerate()
+                .map(|(k, x)| (k + 1) as f64 * (x - 1.0).powi(2))
+                .sum();
+            let g: Vec<f64> = w
+                .iter()
+                .enumerate()
+                .map(|(k, x)| 2.0 * (k + 1) as f64 * (x - 1.0))
+                .collect();
+            (f, g)
+        };
+        let (w, _, iterations, stop) = minimise(4, ITERATIONS, bowl);
+        assert!(stop == "gradient" || stop == "improvement", "{stop}");
+        assert!(iterations < ITERATIONS);
+        assert!(w.iter().all(|x| (x - 1.0).abs() < 1.0 / 1024.0));
+        let (_, _, iterations, stop) = minimise(4, 1, bowl);
+        assert_eq!((iterations, stop), (1, "cap"));
     }
 
     fn person(k: usize) -> (u64, String) {
@@ -2934,24 +3024,15 @@ mod tests {
         let internal = |v: &[Candidate]| -> Vec<(String, u64, Option<u16>, f32)> {
             let mut x: Vec<_> = v
                 .iter()
-                .filter(|c| fold0.contains(c.0.as_str()))
+                .filter(|c| fold0.contains(c.0.as_str()) && (c.5 > 0.0 || c.3.is_none()))
                 .map(|c| (c.0.clone(), c.1, c.3, c.5))
                 .collect();
             x.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
-            x.dedup();
             x
         };
         let (ia, ib) = (internal(&cs), internal(&hc));
-        let pick = |v: &[(String, u64, Option<u16>, f32)], k: &(String, u64, Option<u16>)| {
-            v.iter()
-                .find(|x| (&x.0, x.1, x.2) == (&k.0, k.1, k.2))
-                .map(|x| x.3)
-        };
-        for x in &ia {
-            if let Some(p) = pick(&ib, &(x.0.clone(), x.1, x.2)) {
-                assert_eq!(p, x.3, "{x:?}");
-            }
-        }
+        assert!(!ia.is_empty());
+        assert_eq!(ia, ib);
 
         let swapped = tempfile::tempdir()?;
         fixture(swapped.path(), true)?;

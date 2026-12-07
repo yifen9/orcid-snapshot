@@ -150,7 +150,7 @@ pub struct Fit {
 }
 
 pub fn fit(data: &Data, dim: usize, lambda: f64) -> Fit {
-    let (weights, loss, iterations) = minimise(dim, |w| data.loss_grad(w, lambda));
+    let (weights, loss, iterations, _) = minimise(dim, ITERATIONS, |w| data.loss_grad(w, lambda));
     Fit {
         weights,
         loss,
@@ -162,14 +162,16 @@ pub fn fit(data: &Data, dim: usize, lambda: f64) -> Fit {
 
 pub fn minimise(
     dim: usize,
+    cap: usize,
     objective: impl Fn(&[f64]) -> (f64, Vec<f64>),
-) -> (Vec<f64>, f64, usize) {
+) -> (Vec<f64>, f64, usize, &'static str) {
     let mut w = vec![0.0; dim];
     let (mut f, mut g) = objective(&w);
     let mut ss: Vec<Vec<f64>> = Vec::new();
     let mut ys: Vec<Vec<f64>> = Vec::new();
     let mut iterations = 0;
-    for it in 0..ITERATIONS {
+    let mut stop = "cap";
+    for it in 0..cap {
         iterations = it + 1;
         let mut q = g.clone();
         let mut alphas = Vec::with_capacity(ss.len());
@@ -213,6 +215,7 @@ pub fn minimise(
             step /= 2.0;
         }
         let Some((trial, ft, gt)) = accepted else {
+            stop = "line_search";
             break;
         };
         let s: Vec<f64> = trial.iter().zip(&w).map(|(a, b)| a - b).collect();
@@ -230,11 +233,16 @@ pub fn minimise(
             }
         }
         let gmax = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        if gmax < 1e-7 || improvement < 1e-12 * f.abs().max(1.0) {
+        if gmax < 1e-7 {
+            stop = "gradient";
+            break;
+        }
+        if improvement < 1e-12 * f.abs().max(1.0) {
+            stop = "improvement";
             break;
         }
     }
-    (w, f, iterations)
+    (w, f, iterations, stop)
 }
 
 #[derive(Clone, Default)]
