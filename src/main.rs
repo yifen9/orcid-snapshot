@@ -16,6 +16,8 @@ mod refdata;
 mod ror;
 mod table;
 mod tables;
+mod topic;
+mod union;
 
 #[cfg(test)]
 mod tests;
@@ -75,6 +77,10 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 256)]
         buckets: u32,
+        #[arg(long)]
+        union: bool,
+        #[arg(long)]
+        works: Option<PathBuf>,
     },
     AlignOrg {
         #[arg(long, default_value = "config/snapshot.toml")]
@@ -91,6 +97,26 @@ enum Command {
         release: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
+    },
+    AlignTopic {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        org: Option<PathBuf>,
+        #[arg(long)]
+        embed: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        spill: Option<PathBuf>,
+        #[arg(long)]
+        hide: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        sample_shift: u32,
     },
 }
 
@@ -136,14 +162,27 @@ fn main() -> Result<()> {
             snapshot,
             out,
             buckets,
+            union,
+            works,
         } => {
             let config = Config::load(&config, None)?;
             pool(&config, threads)?;
-            evidence::run(&evidence::Options {
-                snapshot: snapshot.unwrap_or_else(|| config.snapshot_dir()),
-                out: out.unwrap_or_else(|| config.evidence_dir()),
-                buckets,
-            })
+            let snapshot = snapshot.unwrap_or_else(|| config.snapshot_dir());
+            let out = out.unwrap_or_else(|| config.evidence_dir());
+            if union {
+                union::run(&union::Options {
+                    snapshot,
+                    works: works.unwrap_or_else(|| config.out_dir().join("works")),
+                    out: out.join("union"),
+                    buckets,
+                })
+            } else {
+                evidence::run(&evidence::Options {
+                    snapshot,
+                    out,
+                    buckets,
+                })
+            }
         }
         Command::AlignOrg {
             config,
@@ -192,6 +231,36 @@ fn main() -> Result<()> {
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
                 log: config.log_path("align-place"),
+            })
+        }
+        Command::AlignTopic {
+            config,
+            release,
+            threads,
+            org,
+            embed,
+            out,
+            spill,
+            hide,
+            sample_shift,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            let out = out.unwrap_or_else(|| config.align_dir());
+            topic::run(&topic::Options {
+                affiliations: config.out_dir().join("affiliations"),
+                union: config.evidence_dir().join("union"),
+                topics: config.snapshot_dir().join("topics.parquet"),
+                fields: config.snapshot_dir().join("fields.parquet"),
+                embed: embed
+                    .unwrap_or_else(|| config.root().join("embed").join("bge-m3").join("v2")),
+                org: org.unwrap_or_else(|| config.align_dir()),
+                spill: spill.unwrap_or_else(|| out.join(".topic-spill")),
+                out,
+                hide,
+                release: config.release_year()?,
+                sample_shift,
+                log: config.log_path("align-topic"),
             })
         }
     }

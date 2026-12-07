@@ -2,6 +2,96 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const BINS: usize = 16;
+const HISTORY: usize = 8;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+pub fn minimise(
+    dim: usize,
+    cap: usize,
+    objective: impl Fn(&[f64]) -> (f64, Vec<f64>),
+) -> (Vec<f64>, f64, usize, &'static str) {
+    let mut w = vec![0.0; dim];
+    let (mut f, mut g) = objective(&w);
+    let mut ss: Vec<Vec<f64>> = Vec::new();
+    let mut ys: Vec<Vec<f64>> = Vec::new();
+    let mut iterations = 0;
+    let mut stop = "cap";
+    for it in 0..cap {
+        iterations = it + 1;
+        let mut q = g.clone();
+        let mut alphas = Vec::with_capacity(ss.len());
+        for (s, y) in ss.iter().zip(&ys).rev() {
+            let a = dot(s, &q) / dot(y, s);
+            for (qi, yi) in q.iter_mut().zip(y) {
+                *qi -= a * yi;
+            }
+            alphas.push(a);
+        }
+        let gamma = match (ss.last(), ys.last()) {
+            (Some(s), Some(y)) => dot(s, y) / dot(y, y),
+            _ => 1.0 / dot(&g, &g).sqrt().max(1.0),
+        };
+        for x in q.iter_mut() {
+            *x *= gamma;
+        }
+        for ((s, y), a) in ss.iter().zip(&ys).zip(alphas.into_iter().rev()) {
+            let b = dot(y, &q) / dot(y, s);
+            for (qi, si) in q.iter_mut().zip(s) {
+                *qi += (a - b) * si;
+            }
+        }
+        let mut dir: Vec<f64> = q.iter().map(|x| -x).collect();
+        let mut slope = dot(&dir, &g);
+        if slope >= 0.0 {
+            dir = g.iter().map(|x| -x).collect();
+            slope = dot(&dir, &g);
+            ss.clear();
+            ys.clear();
+        }
+        let mut step = 1.0;
+        let mut accepted = None;
+        for _ in 0..32 {
+            let trial: Vec<f64> = w.iter().zip(&dir).map(|(x, d)| x + step * d).collect();
+            let (ft, gt) = objective(&trial);
+            if ft <= f + step * slope / 1024.0 {
+                accepted = Some((trial, ft, gt));
+                break;
+            }
+            step /= 2.0;
+        }
+        let Some((trial, ft, gt)) = accepted else {
+            stop = "line_search";
+            break;
+        };
+        let s: Vec<f64> = trial.iter().zip(&w).map(|(a, b)| a - b).collect();
+        let y: Vec<f64> = gt.iter().zip(&g).map(|(a, b)| a - b).collect();
+        let improvement = f - ft;
+        w = trial;
+        f = ft;
+        g = gt;
+        if dot(&s, &y) > 1e-12 {
+            ss.push(s);
+            ys.push(y);
+            if ss.len() > HISTORY {
+                ss.remove(0);
+                ys.remove(0);
+            }
+        }
+        let gmax = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        if gmax < 1e-7 {
+            stop = "gradient";
+            break;
+        }
+        if improvement < 1e-12 * f.abs().max(1.0) {
+            stop = "improvement";
+            break;
+        }
+    }
+    (w, f, iterations, stop)
+}
 
 #[derive(Clone, Default)]
 pub struct Calibration {
