@@ -775,14 +775,7 @@ pub fn posterior(
         softmax(&mut p);
     } else {
         softmax(&mut p);
-        let share = 1.0 / targets.len() as f64;
-        let mut agree = vec![0.0; p.len()];
-        for (j, c) in b.cands.iter().enumerate() {
-            if targets.contains(&c.ror) {
-                agree[j] = share;
-            }
-        }
-        logit::evidence_posterior(&mut p, &agree, f64::from(model.rho[m.own as usize]));
+        mix_label(&mut p, b, targets, f64::from(model.rho[m.own as usize]));
     }
     Post { p, masked }
 }
@@ -822,42 +815,54 @@ pub fn metric_keys(m: &Mention) -> Vec<(u8, String)> {
     ]
 }
 
-pub fn soft_target(prior: &[f64], t: usize, rho: f64) -> Vec<f32> {
-    let chance = 1.0 / prior.len().max(1) as f64;
-    let mut q: Vec<f64> = prior
-        .iter()
-        .enumerate()
-        .map(|(j, &p)| p * (rho * f64::from(u8::from(j == t)) + (1.0 - rho) * chance))
-        .collect();
-    let z: f64 = q.iter().sum();
-    if z > 0.0 {
-        for x in q.iter_mut() {
-            *x /= z;
-        }
-    } else {
-        q = vec![0.0; prior.len()];
-        q[t] = 1.0;
+pub fn mix_label(p: &mut [f64], b: &Built, targets: &[u32], rho: f64) {
+    let k = b.cands.len();
+    for x in p.iter_mut() {
+        *x *= 1.0 - rho;
     }
+    let share = rho / targets.len().max(1) as f64;
+    for &t in targets {
+        let j = b.cands.iter().position(|c| c.ror == t).unwrap_or(k + 1);
+        p[j] += share;
+    }
+}
+
+pub fn mixture_target(
+    main: &Built,
+    blind: &Built,
+    p_blind: &[f64],
+    labels: &[u32],
+    rho: f64,
+) -> Vec<f32> {
+    let k = main.cands.len();
+    let kb = blind.cands.len();
+    let at = |ror: u32| {
+        main.cands
+            .iter()
+            .position(|c| c.ror == ror)
+            .unwrap_or(k + 1)
+    };
+    let mut q = vec![0.0f64; k + 2];
+    let share = rho / labels.len().max(1) as f64;
+    for &l in labels {
+        q[at(l)] += share;
+    }
+    let rest = 1.0 - rho;
+    for (j, c) in blind.cands.iter().enumerate() {
+        q[at(c.ror)] += rest * p_blind[j];
+    }
+    q[k] += rest * p_blind[kb];
+    q[k + 1] += rest * p_blind[kb + 1];
     q.into_iter().map(|x| x as f32).collect()
 }
 
-pub fn blind_prior(main: &Built, blind: &Built, p_blind: &[f64], truth: u32) -> Vec<f64> {
-    let kb = blind.cands.len();
-    let mut prior: Vec<f64> = main
-        .cands
-        .iter()
-        .map(|c| match blind.cands.iter().position(|x| x.ror == c.ror) {
-            Some(j) => p_blind[j],
-            None if c.ror == truth => p_blind[kb + 1],
-            None => 0.0,
-        })
-        .collect();
-    prior.push(p_blind[kb]);
-    prior.push(p_blind[kb + 1]);
-    prior
-}
-
-fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, usize, usize) {
+fn training_set(
+    ctx: &Ctx,
+    sample: &[u32],
+    model: &Model,
+    leave: bool,
+    first: bool,
+) -> (Set, usize, usize) {
     let rows = &ctx.mentions.rows;
     let parts: Vec<(Set, usize, usize)> = sample
         .par_chunks(1 << 12)
@@ -870,7 +875,8 @@ fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, 
             let mut other = 0;
             for &i in chunk {
                 let m = &rows[i as usize];
-                let truth = ctx.mentions.label(m)[0];
+                let labels = ctx.mentions.label(m);
+                let truth = labels[0];
                 let knock = key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT);
                 let b = ctx.build(
                     i as usize,
@@ -886,20 +892,24 @@ fn training_set(ctx: &Ctx, sample: &[u32], model: &Model, leave: bool) -> (Set, 
                     s.push(&feats, &ment, &one_hot(k + 2, k), 1.0);
                     continue;
                 }
-                let t = b.cands.iter().position(|c| c.ror == truth).unwrap_or(k + 1);
-                other += usize::from(t == k + 1);
-                let prior = if leave {
+                other += usize::from(!b.cands.iter().any(|c| c.ror == truth));
+                let rho = f64::from(model.rho[m.own as usize]);
+                if first {
+                    let q = mixture_target(&b, &b, &vec![0.0; k + 2], labels, 1.0);
+                    s.push(&feats, &ment, &q, rho as f32);
+                    continue;
+                }
+                let q = if leave {
                     let mut p = model.check.scores(&feats, &ment, &mut w);
                     softmax(&mut p);
-                    p
+                    mixture_target(&b, &b, &p, labels, rho)
                 } else {
                     let blind = ctx.build(i as usize, model.view(), true, false, None);
                     let bm = features(&blind, m, ctx.ror, model.internal, &mut blind_feats);
                     let mut p = model.check.scores(&blind_feats, &bm, &mut w);
                     softmax(&mut p);
-                    blind_prior(&b, &blind, &p, truth)
+                    mixture_target(&b, &blind, &p, labels, rho)
                 };
-                let q = soft_target(&prior, t, f64::from(model.rho[m.own as usize]));
                 s.push(&feats, &ment, &q, 1.0);
             }
             (s, knocked, other)
@@ -972,7 +982,13 @@ pub fn shrink(sum: &[f64], n: &[u32], meta: &[(u8, u32)]) -> Reliability {
     }
 }
 
-fn reliability(ctx: &Ctx, pool: &[u32], model: &Model, meta: &[(u8, u32)]) -> Reliability {
+fn reliability(
+    ctx: &Ctx,
+    pool: &[u32],
+    model: &Model,
+    meta: &[(u8, u32)],
+    scored: bool,
+) -> Reliability {
     let rows = &ctx.mentions.rows;
     let vals: Vec<f64> = pool
         .par_chunks(1 << 12)
@@ -985,6 +1001,9 @@ fn reliability(ctx: &Ctx, pool: &[u32], model: &Model, meta: &[(u8, u32)]) -> Re
                     let m = &rows[i as usize];
                     let targets = ctx.mentions.label(m);
                     let b = ctx.build(i as usize, model.view(), true, false, None);
+                    if !scored {
+                        return mass_on(&b, &vec![1.0; b.cands.len() + 2], targets);
+                    }
                     let ment = features(&b, m, ctx.ror, model.internal, &mut feats);
                     let mut p = model.check.scores(&feats, &ment, &mut w);
                     softmax(&mut p);
@@ -1069,6 +1088,7 @@ pub struct Fitted {
     pub losses: Vec<Vec<f64>>,
     pub check_losses: Vec<Vec<f64>>,
     pub round_means: Vec<Vec<f64>>,
+    pub retrievable_means: Vec<f64>,
     pub samples: usize,
     pub options: usize,
     pub knocked: usize,
@@ -1094,21 +1114,29 @@ pub fn fit_model(
     let mut round_means = Vec::new();
     let mut info = (0, 0, 0, 0);
     let mut rel = None;
+    let r0 = reliability(ctx, &pools.reliability, &model, meta, false);
+    say(&format!(
+        "{} round 0 weights: retrievable share source means {:?}",
+        if internal { "internal" } else { "full" },
+        r0.mean
+    ));
+    model.rho = r0.rho;
     for round in 0..ROUNDS {
-        let (set, knocked, other) = training_set(ctx, &pools.sample, &model, false);
+        let first = round == 0;
+        let (set, knocked, other) = training_set(ctx, &pools.sample, &model, false, first);
         if round == 0 {
             model.scorer.standardise(&set);
         }
         let l = model.scorer.fit(&set, epochs, SEED ^ (round as u64 + 1));
         info = (set.len(), set.options(), knocked, other);
         drop(set);
-        let (set, _, left_out) = training_set(ctx, &pools.sample, &model, true);
+        let (set, _, left_out) = training_set(ctx, &pools.sample, &model, true, first);
         if round == 0 {
             model.check.standardise(&set);
         }
         let lc = model.check.fit(&set, epochs, SEED ^ (round as u64 + 1));
         drop(set);
-        let r = reliability(ctx, &pools.reliability, &model, meta);
+        let r = reliability(ctx, &pools.reliability, &model, meta, true);
         say(&format!(
             "{} round {round}: {} samples, {} options, {knocked} knocked out, {other} truth unlisted ({left_out} with the id left out), loss {l:?}, check loss {lc:?}, source means {:?}",
             if internal { "internal" } else { "full" },
@@ -1142,6 +1170,7 @@ pub fn fit_model(
         losses,
         check_losses,
         round_means,
+        retrievable_means: r0.mean,
         samples: info.0,
         options: info.1,
         knocked: info.2,
@@ -1799,6 +1828,7 @@ fn model_json(f: &Fitted, ms: &Mentions, ror: &Ror, meta: &[(u8, u32)]) -> Value
         "reliability_scorer": f.model.check.json(),
         "reliability_scorer_epoch_losses_by_round": f.check_losses,
         "source_means_by_round": f.round_means,
+        "round0_retrievable_source_means": f.retrievable_means,
         "reliability": reliability_json(ms, ror, &f.reliability, meta),
         "training_none_prior": f.prior,
         "unlabelled_none_prior": shares,
@@ -2028,18 +2058,18 @@ pub fn run(o: &Options) -> Result<()> {
                 "evidence": o.evidence, "text_names": o.names, "text_neighbours": o.neighbours,
             },
             "scheme": {
-                "labels": "every own id is a noisy label: its crosswalked active ROR records, with no country filter or vote; a mention trains the scorer when its id resolves to exactly one record, with weight 1 and a soft target over candidates, none and other proportional to prior x (rho x agree + (1 - rho) / options), where rho is the id's learned reliability, agree is 1 on the label's option, and the prior is the reliability scorer's posterior on the id-blind table of the same mention (for the label's record when that table does not list it, its other mass; 0 for other candidates it does not list); round 0 targets are one-hot",
+                "labels": "every own id is a noisy label: its crosswalked active ROR records, with no country filter or vote; the label is right with probability rho, the id's learned reliability, and otherwise the evidence decides; a mention trains the scorer when its id resolves to exactly one record, with weight 1 and the mixture target rho x one-hot(label) + (1 - rho) x the reliability scorer's previous-round posterior on the id-blind table of the same mention, mapped onto the main table (a candidate listed in both keeps its id-blind mass, the label's record gets rho plus its id-blind mass when listed there, id-blind candidates the main table lacks and the id-blind other go to other, none to none, candidates only the main table lists get 0; an id with several records splits rho evenly); round 0 targets are one-hot with weight rho0",
                 "scorer": format!("each candidate gets a score from an MLP with two hidden layers of {} relu units over generic evidence (candidate_inputs); none and other get scores from an MLP with two hidden layers of {} units over mention-level summaries (mention_inputs); a listwise softmax over candidates, none and other is fitted by Adam with a fixed seed on knocked-out and masked training mentions", crate::mlp::HIDDEN, crate::mlp::SMALL),
                 "masked": "a masked posterior hides the mention's own id: it is neither a candidate nor evidence, and the mention's person is left out of the form statistics through the fold",
-                "reliability": format!("{ROUNDS} rounds alternate {EPOCHS} epochs of fitting (warm start) with re-estimating each (source, id) reliability as (sum of the masked posteriors its mentions put on its crosswalked record, 0 when retrieval misses it, + {SMOOTH} x source mean) / (mentions + {SMOOTH}), over at most {PER_ID} hashed mentions per id; the posterior comes from a second scorer of the same form (reliability_scorer) fitted in each round on soft targets of the same form over its own id-blind table, with the mention's id left out of the form statistics as well, so that no id vouches for itself; round 0 weights are 1; the fourth fit uses the third estimate and inference uses the fourth"),
+                "reliability": format!("{ROUNDS} rounds alternate {EPOCHS} epochs of fitting (warm start) with re-estimating each (source, id) reliability as (sum of the masked posteriors its mentions put on its crosswalked record, 0 when retrieval misses it, + {SMOOTH} x source mean) / (mentions + {SMOOTH}), over at most {PER_ID} hashed mentions per id; the posterior comes from a second scorer of the same form (reliability_scorer) over its own id-blind table, with the mention's id left out of the form statistics as well, so that no id vouches for itself, fitted on rho x one-hot(the label's record in the id-blind table, else other) + (1 - rho) x its own previous-round posterior; round 0 has no scorer yet and uses rho0, the same smoothed estimate with the share of the id's mentions whose record the id-blind table lists in place of the posterior mass, as the sample weight of one-hot targets for both scorers and as the reliability in the form statistics; the fourth fit uses the third estimate and inference uses the fourth"),
                 "form_share": "the share of other persons with the same form whose own-id label names the candidate, each label weighted by its id's learned reliability while the denominator counts every labelled person, so the unreliable part of a label points nowhere; each person counts once per form, split evenly over their labels; form_labelled is the labelled person count; form_reliable_fraction is the reliability-weighted part of that count (sum of rho x person mass / sum of person mass), smoothed as ln((r n + 1) / (n + 1)), an input for every candidate and for the mention network; each model uses its own reliabilities",
                 "form_city_share": "the same share and reliable fraction over mentions with the same form and stated city",
                 "text": "bge-m3 neighbours of the raw organisation name and stated country: 16 ROR records in the stated country and 4 worldwide, joined by raw name and raw country; the cosine is an input for every candidate, 0 when absent",
                 "folds": "4 folds by splitmix64(orcid code) & 3; a contributing mention uses only the other folds in its form shares",
                 "holdout": "persons with (splitmix64(orcid code) >> 8) & 15 == 0 are held out; == 1 is the calibration fold, used only to fit one temperature per model; both are excluded from every fit, the form statistics, the reliability estimate and the city prior",
-                "knockout": format!("1/{KNOCKOUT} of training mentions lose their true candidate and target none; a truth that retrieval misses targets other"),
+                "knockout": format!("1/{KNOCKOUT} of training mentions lose their true candidate and target none with weight 1 in every round; a truth that retrieval misses targets other"),
                 "prior_shift": "after the temperature, EM on unlabelled mentions re-estimates the none prior per table and section; the shift applies to mentions without an own id",
-                "evidence": "at inference the own id's records join the candidates and enter as evidence with the id's learned reliability: p is proportional to p_scorer x (rho x agree + (1 - rho) / options)",
+                "evidence": "at inference the own id's records join the candidates and enter with the id's learned reliability under the same noisy-label model: p = rho x one-hot(the id's records, split evenly) + (1 - rho) x p_scorer, for each model with its own rho; the masked columns stay the scorer's own posterior",
                 "outside": "none and other are separated only by the knockout simulation; analyses of mass outside the listed candidates should use p_none + p_other",
                 "keep": format!("each model keeps at most {KEEP} candidates by the candidate's part of the reliable label mass in the form share + exact-name kind + cosine (+ OpenAlex share and half the related share for the full model) before own-id records are added; the internal model never sees OpenAlex; org_candidates holds the union, a candidate outside a model's set has p 0 there"),
                 "masked_columns": "p_masked, p_none_masked and p_other_masked are the masked posteriors of mentions with an own id (null otherwise), from which held-out metrics can be recomputed",
@@ -2343,7 +2373,7 @@ mod tests {
             .take(4)
             .collect();
         assert!(!sample.is_empty());
-        let (set, knocked, _) = training_set(&c, &sample, &model, false);
+        let (set, knocked, _) = training_set(&c, &sample, &model, false, false);
         assert_eq!(knocked, sample.len());
         for s in 0..set.len() {
             let k = (set.start[s + 1] - set.start[s]) as u32;
@@ -2390,12 +2420,60 @@ mod tests {
         assert_eq!(reliable_left(0.5, &[(0, 0.25)], None), 0.5);
     }
 
+    fn table(rors: &[u32]) -> Built {
+        Built {
+            cands: rors
+                .iter()
+                .map(|&ror| Cand {
+                    ror,
+                    keep: true,
+                    ..Cand::default()
+                })
+                .collect(),
+            ..Built::default()
+        }
+    }
+
     #[test]
-    fn the_soft_target_is_the_one_hot_label_at_full_reliability_and_the_id_blind_posterior_at_none()
-    {
-        let prior = [0.5, 0.25, 0.125, 0.125];
-        assert_eq!(soft_target(&prior, 1, 1.0), vec![0.0, 1.0, 0.0, 0.0]);
-        assert_eq!(soft_target(&prior, 1, 0.0), vec![0.5, 0.25, 0.125, 0.125]);
+    fn the_mixture_target_sums_to_one_and_is_the_label_at_full_reliability_and_the_mapped_id_blind_posterior_at_none()
+     {
+        let main = table(&[0, 1, 2]);
+        let blind = table(&[0, 3]);
+        let p_blind = [0.25, 0.125, 0.5, 0.125];
+        for labels in [[1u32].as_slice(), &[0], &[4], &[0, 1]] {
+            for rho in [0.0, 0.25, 0.5, 1.0] {
+                let q = mixture_target(&main, &blind, &p_blind, labels, rho);
+                assert_eq!(q.len(), 5);
+                let total: f64 = q.iter().map(|&x| f64::from(x)).sum();
+                assert!((total - 1.0).abs() < 1e-6, "{labels:?} {rho} {q:?}");
+                assert_eq!(q[2], 0.0);
+            }
+        }
+        assert_eq!(
+            mixture_target(&main, &blind, &p_blind, &[1], 1.0),
+            one_hot(5, 1)
+        );
+        assert_eq!(
+            mixture_target(&main, &blind, &p_blind, &[4], 1.0),
+            one_hot(5, 4)
+        );
+        assert_eq!(
+            mixture_target(&main, &blind, &p_blind, &[1], 0.0),
+            vec![0.25, 0.0, 0.0, 0.5, 0.25]
+        );
+        assert_eq!(
+            mixture_target(&main, &blind, &p_blind, &[1], 0.5),
+            vec![0.125, 0.5, 0.0, 0.25, 0.125]
+        );
+        assert_eq!(mixture_target(&main, &blind, &p_blind, &[0], 0.5)[0], 0.625);
+        let q = mixture_target(&main, &blind, &p_blind, &[0, 1], 0.5);
+        assert_eq!((q[0], q[1]), (0.375, 0.25));
+        let q = mixture_target(&blind, &blind, &p_blind, &[1], 0.5);
+        assert_eq!(q, vec![0.125, 0.0625, 0.25, 0.5625]);
+    }
+
+    #[test]
+    fn training_targets_are_one_hot_with_weight_rho_in_round_zero_and_mixtures_afterwards() {
         let (r, ms) = toy();
         let p = parts(&ms);
         let c = ctx(&ms, &r, &p);
@@ -2409,17 +2487,30 @@ mod tests {
                     && !key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT)
             })
             .collect();
-        model.rho = vec![1.0; ms.owns.len()];
-        let (set, _, _) = training_set(&c, &sample, &model, false);
-        for (s, &i) in sample.iter().enumerate() {
-            let b = c.build(i as usize, model.view(), false, false, None);
+        let truth_at = |b: &Built, i: u32| {
             let truth = ms.label(&ms.rows[i as usize])[0];
             let k = b.cands.len();
-            let t = b.cands.iter().position(|x| x.ror == truth).unwrap_or(k + 1);
-            assert_eq!(set.target(s), one_hot(k + 2, t).as_slice());
+            b.cands.iter().position(|x| x.ror == truth).unwrap_or(k + 1)
+        };
+        for leave in [false, true] {
+            let (set, _, _) = training_set(&c, &sample, &model, leave, true);
+            for (s, &i) in sample.iter().enumerate() {
+                let b = c.build(i as usize, model.view(), leave, false, None);
+                let k = b.cands.len();
+                assert_eq!(set.target(s), one_hot(k + 2, truth_at(&b, i)).as_slice());
+                assert_eq!(set.weight[s], model.rho[ms.rows[i as usize].own as usize]);
+            }
+        }
+        model.rho = vec![1.0; ms.owns.len()];
+        let (set, _, _) = training_set(&c, &sample, &model, false, false);
+        for (s, &i) in sample.iter().enumerate() {
+            let b = c.build(i as usize, model.view(), false, false, None);
+            let k = b.cands.len();
+            assert_eq!(set.target(s), one_hot(k + 2, truth_at(&b, i)).as_slice());
+            assert_eq!(set.weight[s], 1.0);
         }
         model.rho = vec![0.0; ms.owns.len()];
-        let (set, _, _) = training_set(&c, &sample, &model, true);
+        let (set, _, _) = training_set(&c, &sample, &model, true, false);
         let mut w = Work::default();
         let mut feats = Vec::new();
         for (s, &i) in sample.iter().enumerate() {
@@ -2436,7 +2527,67 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_id_labelling_most_of_a_form_loses_while_an_id_that_alone_retrieves_its_record_keeps_it()
+    fn rho0_is_the_smoothed_share_of_mentions_whose_record_the_id_blind_table_lists() {
+        let (r, mut ms) = toy();
+        let alpha = ms.rows[0].name;
+        ms.rows
+            .push(mention(kept(1 << 20), 1 << 20, alpha, 0, 2, 0));
+        let p = parts(&ms);
+        let c = ctx(&ms, &r, &p);
+        let model = Model::new(false, ms.owns.len());
+        let pool = pools(&ms).reliability;
+        let meta = own_meta(&ms);
+        let got = reliability(&c, &pool, &model, &meta, false);
+        let owns = ms.owns.len();
+        let mut listed = vec![0.0f64; owns];
+        let mut n = vec![0.0f64; owns];
+        for &i in &pool {
+            let m = &ms.rows[i as usize];
+            let b = c.build(i as usize, model.view(), true, false, None);
+            let hit = ms
+                .label(m)
+                .iter()
+                .any(|t| b.cands.iter().any(|x| x.ror == *t && x.keep));
+            listed[m.own as usize] += f64::from(u8::from(hit));
+            n[m.own as usize] += 1.0;
+        }
+        for o in 1..owns {
+            let same: Vec<usize> = (1..owns).filter(|&x| meta[x].0 == meta[o].0).collect();
+            let mean = same.iter().map(|&x| listed[x]).sum::<f64>()
+                / same.iter().map(|&x| n[x]).sum::<f64>();
+            let want = ((listed[o] + SMOOTH * mean) / (n[o] + SMOOTH)).min(f64::from(RHO_CAP));
+            assert!(
+                (f64::from(got.rho[o]) - want).abs() < 1e-6,
+                "{o} {:?} {want}",
+                got.rho
+            );
+        }
+        assert!(listed[3] > 0.0 && listed[3] < n[3], "{listed:?} {n:?}");
+        assert!(got.rho[3] < got.rho[1], "{:?}", got.rho);
+        assert_eq!(got.rho[1], RHO_CAP);
+    }
+
+    #[test]
+    fn the_inference_mixture_puts_rho_on_the_id_records_and_sums_to_one() {
+        let b = table(&[0, 1, 2]);
+        let base = vec![0.25, 0.125, 0.125, 0.25, 0.25];
+        for targets in [[1u32].as_slice(), &[0, 2], &[7]] {
+            for rho in [0.0, 0.5, f64::from(RHO_CAP)] {
+                let mut p = base.clone();
+                mix_label(&mut p, &b, targets, rho);
+                assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{p:?}");
+            }
+        }
+        let mut p = base.clone();
+        mix_label(&mut p, &b, &[0, 2], 0.5);
+        assert_eq!(p, vec![0.375, 0.0625, 0.3125, 0.125, 0.125]);
+        let mut p = base;
+        mix_label(&mut p, &b, &[1], 0.0);
+        assert_eq!(p, vec![0.25, 0.125, 0.125, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn a_wrong_id_labelling_most_of_a_form_loses_in_both_scorers_while_a_reliable_id_the_id_blind_evidence_can_list_keeps_its_record()
      {
         let records = 9usize;
         let mut r = Ror {
@@ -2492,6 +2643,7 @@ mod tests {
             plan.extend([(f as u32, rg_own[k], 1); 2]);
         }
         plan.extend([(delta, ror_own[8], 0); 4]);
+        plan.extend([(delta, rg_own[8], 1); 4]);
         let mut rows = Vec::new();
         let mut next = 0u64;
         for k in 0..8 * plan.len() {
@@ -2520,17 +2672,60 @@ mod tests {
         let model = fit_model(&c, &pools(&ms), &meta, true, 512, &|_: &str| ()).model;
         let rho = model.rho.clone();
         assert!(rho[wrong as usize] < 0.5, "{rho:?}");
+        assert!(rho[ror_own[8] as usize] > 0.5, "{rho:?}");
+        assert!(rho[rg_own[8] as usize] > 0.5, "{rho:?}");
+        let first = |own: u32| {
+            (0..ms.rows.len())
+                .find(|&i| ms.rows[i].own == own)
+                .unwrap_or(0)
+        };
+        let mut w = Work::default();
+        let mut feats = Vec::new();
+        let both = |i: usize, w: &mut Work, feats: &mut Vec<f32>| {
+            let m = &ms.rows[i];
+            let main = c.build(i, model.view(), false, false, None);
+            let post = posterior(&main, m, &[], &model, &r, w, feats);
+            let blind = c.build(i, model.view(), true, false, None);
+            let ment = features(&blind, m, &r, true, feats);
+            let mut check = model.check.scores(feats, &ment, w);
+            softmax(&mut check);
+            let at = |b: &Built, p: &[f64], ror: u32| {
+                b.cands
+                    .iter()
+                    .position(|x| x.ror == ror)
+                    .map_or(0.0, |j| p[j])
+            };
+            let kb = blind.cands.len();
+            let km = main.cands.len();
+            (
+                [
+                    at(&main, &post.masked, 0),
+                    at(&main, &post.masked, 1),
+                    at(&main, &post.masked, 8),
+                    post.masked[km].max(post.masked[km + 1]),
+                ],
+                [
+                    at(&blind, &check, 0),
+                    at(&blind, &check, 1),
+                    at(&blind, &check, 8),
+                    check[kb].max(check[kb + 1]),
+                ],
+            )
+        };
+        let (main, check) = both(first(wrong), &mut w, &mut feats);
+        assert!(main[0] > main[1], "{rho:?} {main:?}");
+        assert!(check[0] > check[1], "{rho:?} {check:?}");
+        for own in [ror_own[8], rg_own[8]] {
+            let (main, check) = both(first(own), &mut w, &mut feats);
+            assert!(main[2] > main[3], "{rho:?} {main:?}");
+            assert!(check[2] > check[3], "{rho:?} {check:?}");
+        }
         let models = [model.clone(), model];
         let p_of = |out: &Out, ror: u32| {
             out.cands
                 .iter()
                 .find(|x| x.ror == ror)
                 .map_or(0.0, |x| x.p[1])
-        };
-        let first = |own: u32| {
-            (0..ms.rows.len())
-                .find(|&i| ms.rows[i].own == own)
-                .unwrap_or(0)
         };
         let out = infer(&c, &models, first(wrong));
         assert_eq!(out.top.map(|t| t.0), Some(0), "{rho:?} {out:?}");
