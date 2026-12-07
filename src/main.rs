@@ -13,6 +13,7 @@ mod oa;
 mod place;
 mod record;
 mod refdata;
+mod role;
 mod ror;
 mod table;
 mod tables;
@@ -97,6 +98,16 @@ enum Command {
         release: Option<String>,
         #[arg(long)]
         threads: Option<usize>,
+    },
+    AlignRole {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        embed: Option<PathBuf>,
     },
     AlignTopic {
         #[arg(long, default_value = "config/snapshot.toml")]
@@ -231,6 +242,28 @@ fn main() -> Result<()> {
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
                 log: config.log_path("align-place"),
+            })
+        }
+        Command::AlignRole {
+            config,
+            release,
+            threads,
+            embed,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            role::run(&role::Options {
+                snapshot: config.out_dir(),
+                union: config.evidence_dir().join("union"),
+                embed: embed.unwrap_or_else(|| config.root().join("embed/bge-m3/v2")),
+                out: config.align_dir(),
+                release: config.release_year()?,
+                release_name: config.release.clone(),
+                log: config.log_path("align-role"),
+                clusters: role::CLUSTERS,
+                min_labelled: role::MIN_LABELLED,
+                parts: role::PARTS,
+                rescore: role::RESCORE,
             })
         }
         Command::AlignTopic {
