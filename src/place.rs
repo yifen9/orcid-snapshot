@@ -1,18 +1,19 @@
 use crate::align::{
-    Coverage, KNOCKOUT, SAMPLE, TOP_COUNTRIES, distinct, metric_keys, select, source_name,
+    CHECK, Coverage, FLOOR, KNOCKOUT, SAMPLE, SEED, metric_keys, select, source_name, without,
 };
 use crate::geo::{COLLOQUIAL, Gazetteer, HISTORIC, MAIN, PREFERRED, SHORT};
 use crate::io::{Log, write_json};
-use crate::logit::{self, Data, Fit, Groups, Sparse, softmax};
+use crate::logit::{self, Groups};
 use crate::mention::{
-    self, GROUPS, Mention, Mentions, NO_HOST, NO_PUT, NO_SECTION, SECTIONS, TABLES, fold, holdout,
-    key_hash,
+    self, GROUPS, Mention, Mentions, NO_HOST, NO_PUT, NO_SECTION, SECTIONS, TABLES, calibration,
+    excluded, fold, holdout, key_hash,
 };
+use crate::mlp::{Scored, Scorer, Set, Work, softmax, temperature};
 use crate::oa::{self, Oa};
 use crate::ror::{Ror, country_text};
 use crate::table::{
-    Writer, f32s, flags, opt_strs, opt_u16s, opt_u32s, opt_u64s, scan, strs, text_at, texts, u8s,
-    u32s, values,
+    Writer, f32s, flags, opt_f32s, opt_strs, opt_u16s, opt_u32s, opt_u64s, scan, strs, text_at,
+    texts, u8s, u32s, values,
 };
 use anyhow::{Result, bail};
 use arrow_array::Array;
@@ -20,16 +21,18 @@ use arrow_array::types::{Float32Type, UInt8Type, UInt16Type, UInt64Type};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const KEEP: usize = 16;
 const CHUNK: usize = 1 << 20;
-const LAMBDA: f64 = 1.0 / 65536.0;
-const FLOOR: f32 = 1.0 / 64.0;
+const EPOCHS: usize = 8;
 const SALT_SAMPLE: u64 = 8;
 const SALT_KNOCK: u64 = 16;
 const SALT_PRIOR: u64 = 32;
+const SALT_CALIB: u64 = 64;
+const SALT_CHECK: u64 = 128;
 
 const P_FLAGS: usize = 0;
 const P_NAMED: usize = 5;
@@ -38,16 +41,22 @@ const P_CLASS_A: usize = 7;
 const P_POP: usize = 8;
 const P_PRIOR: usize = 9;
 const P_LOGPRIOR: usize = 10;
-const P_UNSEEN: usize = 11;
+const P_PRIOR_N: usize = 11;
 const P_OA: usize = 12;
 const P_LOGOA: usize = 13;
-const P_REGION: usize = 14;
-const P_REGION_MISS: usize = 15;
-const P_NONE: usize = 16;
-const P_NONE_NAMED: usize = P_NONE + GROUPS;
-const P_NONE_PRIOR: usize = P_NONE_NAMED + 1;
-const P_NONE_OA: usize = P_NONE_PRIOR + 1;
-pub const DIM: usize = P_NONE_OA + 1;
+const P_HAS_OA: usize = 14;
+const P_REGION: usize = 15;
+const P_REGION_STATED: usize = 16;
+const P_AGREE: usize = 17;
+pub const DC: usize = 18;
+
+const Q_COUNT: usize = 0;
+const Q_NAMES: usize = 1;
+const Q_PRIOR_N: usize = 2;
+const Q_OA: usize = 3;
+const Q_AGREE: usize = 4;
+const Q_GROUP: usize = 5;
+pub const DM: usize = Q_GROUP + GROUPS;
 
 pub const E_NAMES: u16 = 1;
 pub const E_ORG: u16 = 2;
@@ -55,9 +64,10 @@ pub const E_PRIOR: u16 = 4;
 pub const E_OA: u16 = 8;
 pub const E_TRUNCATED: u16 = 16;
 pub const E_REGION: u16 = 32;
+pub const E_OWN: u16 = 64;
 
-pub fn feature_names() -> Vec<String> {
-    let mut n: Vec<String> = [
+pub fn candidate_inputs() -> Vec<String> {
+    [
         "name_main",
         "name_preferred",
         "name_historic",
@@ -65,27 +75,35 @@ pub fn feature_names() -> Vec<String> {
         "name_short",
         "named",
         "log_name_candidates",
-        "class_a",
+        "feature_class_a",
         "log_population_over_16",
-        "prior_share",
-        "log_prior_share",
-        "prior_unseen_x_log_n",
+        "city_prior_share",
+        "log_smoothed_city_prior_share",
+        "log_city_prior_n",
         "oa_share",
         "log_oa_share",
+        "oa_present",
         "region_matches_admin1",
-        "region_stated_no_match",
+        "region_stated",
+        "org_agreement_masked",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+pub fn mention_inputs() -> Vec<String> {
+    let mut n: Vec<String> = [
+        "log_candidates",
+        "log_name_candidates",
+        "log_city_prior_n",
+        "oa_present",
+        "max_org_agreement_masked",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    for g in 0..GROUPS {
-        n.push(format!("none_{}", Mention::group_name(g)));
-    }
-    n.extend(
-        ["none_named", "none_log_prior_n", "none_oa_present"]
-            .iter()
-            .map(|s| s.to_string()),
-    );
+    n.extend((0..GROUPS).map(Mention::group_name));
     n
 }
 
@@ -98,34 +116,72 @@ pub struct Options {
     pub out: PathBuf,
     pub release: u16,
     pub release_name: String,
+    pub residuals: Vec<String>,
     pub log: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OrgEntry {
+    pub ror: u32,
+    pub p: [f32; 2],
+    pub pm: [f32; 2],
 }
 
 #[derive(Default)]
 pub struct OrgPost {
+    pub idx: Vec<u32>,
     pub start: Vec<u64>,
-    pub entries: Vec<(u32, f32, f32)>,
+    pub entries: Vec<OrgEntry>,
 }
 
 impl OrgPost {
-    pub fn of(&self, m: usize) -> &[(u32, f32, f32)] {
-        &self.entries[self.start[m] as usize..self.start[m + 1] as usize]
+    pub fn of(&self, m: usize) -> &[OrgEntry] {
+        match self.idx.binary_search(&(m as u32)) {
+            Ok(k) => &self.entries[self.start[k] as usize..self.start[k + 1] as usize],
+            Err(_) => &[],
+        }
+    }
+
+    fn push(&mut self, m: usize, list: &[OrgEntry]) {
+        if self.start.is_empty() {
+            self.start.push(0);
+        }
+        self.idx.push(m as u32);
+        self.entries.extend_from_slice(list);
+        self.start.push(self.entries.len() as u64);
     }
 }
 
-fn read_org(dir: &Path, ms: &Mentions, ror: &Ror) -> Result<OrgPost> {
-    let mut counts: Vec<u8> = Vec::with_capacity(ms.rows.len());
+pub struct OrgMeta {
+    pub counts: Vec<u8>,
+    pub rho: Vec<[f32; 2]>,
+}
+
+fn read_meta(dir: &Path, ms: &Mentions) -> Result<OrgMeta> {
+    let mut meta = OrgMeta {
+        counts: Vec::with_capacity(ms.rows.len()),
+        rho: Vec::with_capacity(ms.rows.len()),
+    };
     let mut bad = 0u64;
     scan(
         &dir.join("org_mentions.parquet"),
-        &["orcid", "put_code", "host_index", "n_candidates"],
+        &[
+            "orcid",
+            "put_code",
+            "host_index",
+            "n_candidates",
+            "own_reliability",
+            "own_reliability_internal",
+        ],
         |b| {
             let orcid = texts(b, "orcid")?;
             let put = values::<UInt64Type>(b, "put_code")?;
             let host = values::<UInt16Type>(b, "host_index")?;
             let n = values::<UInt8Type>(b, "n_candidates")?;
+            let r0 = values::<Float32Type>(b, "own_reliability")?;
+            let r1 = values::<Float32Type>(b, "own_reliability_internal")?;
             for r in 0..b.num_rows() {
-                let k = counts.len();
+                let k = meta.counts.len();
                 let Some(m) = ms.rows.get(k) else {
                     bail!("org_mentions has more rows than the mentions");
                 };
@@ -142,94 +198,173 @@ fn read_org(dir: &Path, ms: &Mentions, ror: &Ror) -> Result<OrgPost> {
                 if p != m.put_code || h != m.host || orcid.value(r) != ms.orcid_text(m.orcid) {
                     bad += 1;
                 }
-                counts.push(n.value(r));
+                meta.counts.push(n.value(r));
+                let get = |a: &arrow_array::PrimitiveArray<Float32Type>| {
+                    if a.is_valid(r) { a.value(r) } else { 0.0 }
+                };
+                meta.rho.push([get(r0), get(r1)]);
             }
             Ok(())
         },
     )?;
-    if counts.len() != ms.rows.len() || bad > 0 {
+    if meta.counts.len() != ms.rows.len() || bad > 0 {
         bail!(
             "org_mentions does not line up with the mentions ({} rows, {bad} mismatches)",
-            counts.len()
+            meta.counts.len()
         );
     }
-    let mut post = OrgPost {
-        start: Vec::with_capacity(counts.len() + 1),
-        entries: Vec::new(),
+    Ok(meta)
+}
+
+fn stream(
+    dir: &Path,
+    counts: &[u8],
+    ror: &Ror,
+    mut each: impl FnMut(Range<usize>, &OrgPost) -> Result<()>,
+) -> Result<()> {
+    let n = counts.len();
+    let need = |a: usize, b: usize| -> usize { counts[a..b].iter().map(|&c| usize::from(c)).sum() };
+    let mut begin = 0;
+    let mut end = CHUNK.min(n);
+    let mut want = need(begin, end);
+    let mut entries: Vec<OrgEntry> = Vec::new();
+    let mut flush = |entries: &mut Vec<OrgEntry>,
+                     begin: &mut usize,
+                     end: &mut usize,
+                     want: &mut usize|
+     -> Result<()> {
+        while *begin < n && entries.len() == *want {
+            let mut post = OrgPost {
+                idx: (*begin as u32..*end as u32).collect(),
+                start: Vec::with_capacity(*end - *begin + 1),
+                entries: std::mem::take(entries),
+            };
+            let mut acc = 0u64;
+            post.start.push(0);
+            for &c in &counts[*begin..*end] {
+                acc += u64::from(c);
+                post.start.push(acc);
+            }
+            each(*begin..*end, &post)?;
+            *begin = *end;
+            *end = (*begin + CHUNK).min(n);
+            *want = need(*begin, *end);
+        }
+        Ok(())
     };
-    let mut acc = 0u64;
-    post.start.push(0);
-    for c in &counts {
-        acc += u64::from(*c);
-        post.start.push(acc);
-    }
-    post.entries.reserve(acc as usize);
+    flush(&mut entries, &mut begin, &mut end, &mut want)?;
     scan(
         &dir.join("org_candidates.parquet"),
-        &["ror", "p", "p_internal"],
+        &["ror", "p", "p_internal", "p_masked", "p_masked_internal"],
         |b| {
             let id = texts(b, "ror")?;
             let p = values::<Float32Type>(b, "p")?;
             let pi = values::<Float32Type>(b, "p_internal")?;
-            for r in 0..b.num_rows() {
-                let idx = ror.index(id.value(r)).unwrap_or(u32::MAX);
-                post.entries.push((idx, p.value(r), pi.value(r)));
+            let pm = values::<Float32Type>(b, "p_masked")?;
+            let pmi = values::<Float32Type>(b, "p_masked_internal")?;
+            let batch: Vec<OrgEntry> = (0..b.num_rows())
+                .into_par_iter()
+                .map(|r| {
+                    let full = [p.value(r), pi.value(r)];
+                    let masked = [
+                        if pm.is_valid(r) { pm.value(r) } else { full[0] },
+                        if pmi.is_valid(r) {
+                            pmi.value(r)
+                        } else {
+                            full[1]
+                        },
+                    ];
+                    OrgEntry {
+                        ror: ror.index(id.value(r)).unwrap_or(u32::MAX),
+                        p: full,
+                        pm: masked,
+                    }
+                })
+                .collect();
+            for e in batch {
+                if begin >= n {
+                    bail!("org_candidates has more rows than org_mentions announces");
+                }
+                entries.push(e);
+                flush(&mut entries, &mut begin, &mut end, &mut want)?;
             }
             Ok(())
         },
     )?;
-    if post.entries.len() as u64 != acc {
-        bail!("org_candidates does not line up with org_mentions");
+    flush(&mut entries, &mut begin, &mut end, &mut want)?;
+    if begin < n {
+        bail!("org_candidates ended before every mention was covered");
     }
-    Ok(post)
+    Ok(())
 }
 
 #[derive(Default)]
 pub struct Prior {
     pub index: HashMap<u64, (u64, u64)>,
     pub entries: Vec<(u32, [f32; 8])>,
+    pub excluded_contributors: u64,
 }
 
 fn prior_key(city: u32, cc: u16) -> u64 {
     (u64::from(city) << 16) | u64::from(cc)
 }
 
+type PriorTuple = (u64, u32, u8, f32, f32, u64);
+
+fn prior_tuples(
+    ms: &Mentions,
+    ror: &Ror,
+    gaz: &Gazetteer,
+    range: Range<usize>,
+    org: &OrgPost,
+) -> Vec<PriorTuple> {
+    range
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let m = &ms.rows[i];
+            let mut out = Vec::new();
+            if m.city == 0 || excluded(m.orcid) {
+                return out;
+            }
+            let k = fold(m.orcid) as u8;
+            for e in org.of(i) {
+                if e.ror == u32::MAX {
+                    continue;
+                }
+                for &g in &ror.locations[e.ror as usize] {
+                    if gaz.names_of(g).binary_search(&m.city).is_ok()
+                        && let Some(place) = gaz.index(g)
+                    {
+                        out.push((
+                            prior_key(m.city, m.country),
+                            place as u32,
+                            k,
+                            e.p[0],
+                            e.p[1],
+                            m.orcid,
+                        ));
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 impl Prior {
-    pub fn build(ctx: &Ctx) -> Self {
-        let rows = &ctx.mentions.rows;
-        let mut tuples: Vec<(u64, u32, u8, f32, f32)> = (0..rows.len())
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let m = &rows[i];
-                let mut out = Vec::new();
-                if m.city == 0 || holdout(m.orcid) {
-                    return out;
-                }
-                let k = fold(m.orcid) as u8;
-                for &(r, p, pi) in ctx.org.of(i) {
-                    if r == u32::MAX {
-                        continue;
-                    }
-                    for &g in &ctx.ror.locations[r as usize] {
-                        if ctx.gaz.names_of(g).binary_search(&m.city).is_ok()
-                            && let Some(place) = ctx.gaz.index(g)
-                        {
-                            out.push((prior_key(m.city, m.country), place as u32, k, p, pi));
-                        }
-                    }
-                }
-                out
-            })
-            .collect();
+    pub fn from_tuples(mut tuples: Vec<PriorTuple>) -> Self {
         tuples.par_sort_unstable_by(|a, b| {
-            (a.0, a.1, a.2)
-                .cmp(&(b.0, b.1, b.2))
+            (a.0, a.1, a.2, a.5)
+                .cmp(&(b.0, b.1, b.2, b.5))
                 .then(a.3.total_cmp(&b.3))
                 .then(a.4.total_cmp(&b.4))
         });
-        let mut prior = Prior::default();
+        let mut prior = Prior {
+            excluded_contributors: tuples.iter().filter(|t| excluded(t.5)).count() as u64,
+            ..Prior::default()
+        };
         let mut prev: Option<(u64, u32)> = None;
-        for &(key, place, k, p, pi) in &tuples {
+        for &(key, place, k, p, pi, _) in &tuples {
             if prev != Some((key, place)) {
                 let pos = prior.entries.len() as u64;
                 prior
@@ -281,28 +416,31 @@ impl Prior {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PCand {
     pub place: u32,
     pub flags: u8,
     pub named: bool,
-    pub agree: [f32; 2],
+    pub agree: f32,
+    pub agree_m: f32,
     pub oa: f32,
-    pub prior: [f32; 2],
+    pub prior: f32,
     pub region: bool,
-    pub src: [bool; 2],
-    pub sel: [bool; 2],
+    pub src: bool,
+    pub keep: bool,
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct PBuilt {
     pub cands: Vec<PCand>,
     pub names: usize,
-    pub prior_n: [f32; 2],
+    pub prior_n: f32,
     pub has_oa: bool,
     pub truncated: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub mentions: &'a Mentions,
     pub ror: &'a Ror,
@@ -310,6 +448,7 @@ pub struct Ctx<'a> {
     pub org: &'a OrgPost,
     pub oa: &'a Oa,
     pub prior: &'a Prior,
+    pub rho: &'a [[f32; 2]],
 }
 
 fn slot(cands: &mut Vec<PCand>, place: u32) -> &mut PCand {
@@ -324,6 +463,10 @@ fn slot(cands: &mut Vec<PCand>, place: u32) -> &mut PCand {
         }
     };
     &mut cands[pos]
+}
+
+fn pop(gaz: &Gazetteer, place: u32) -> f32 {
+    (1.0 + gaz.population[place as usize].max(0) as f32).ln() / 16.0
 }
 
 impl Ctx<'_> {
@@ -341,51 +484,65 @@ impl Ctx<'_> {
         }
     }
 
-    pub fn build(&self, idx: usize) -> PBuilt {
+    pub fn build(&self, idx: usize, v: usize, with_own: bool, drop: Option<u32>) -> PBuilt {
         let m = &self.mentions.rows[idx];
         let mut b = PBuilt::default();
         let mut cands: Vec<PCand> = Vec::new();
         if m.city == 0 {
             return b;
         }
+        let gone = |p: u32| Some(p) == drop;
         if m.country != 0 {
-            let list = self.gaz.candidates(m.city, m.country);
+            let list: Vec<(u32, u8)> = self
+                .gaz
+                .candidates(m.city, m.country)
+                .iter()
+                .copied()
+                .filter(|x| !gone(x.0))
+                .collect();
             b.names = list.len();
-            for &(p, f) in list {
+            for (p, f) in list {
                 let c = slot(&mut cands, p);
                 c.flags = f;
                 c.named = true;
-                c.src = [true; 2];
+                c.src = true;
             }
         }
-        for &(r, p, pi) in self.org.of(idx) {
-            if r == u32::MAX {
+        for e in self.org.of(idx) {
+            if e.ror == u32::MAX {
                 continue;
             }
-            let locs = &self.ror.locations[r as usize];
+            let locs = &self.ror.locations[e.ror as usize];
             let share = 1.0 / locs.len().max(1) as f32;
             for &g in locs {
-                if let Some(place) = self.gaz.index(g) {
+                if let Some(place) = self.gaz.index(g)
+                    && !gone(place as u32)
+                {
                     let c = slot(&mut cands, place as u32);
-                    c.agree[0] += p * share;
-                    c.agree[1] += pi * share;
-                    c.src[0] |= p > 0.0;
-                    c.src[1] |= pi > 0.0;
+                    c.agree += e.p[v] * share;
+                    c.agree_m += e.pm[v] * share;
+                    c.src |= e.pm[v] > 0.0;
                 }
             }
         }
-        let exclude = (!holdout(m.orcid)).then(|| fold(m.orcid));
+        let exclude = (!excluded(m.orcid)).then(|| fold(m.orcid));
         let (n, shares) = self.prior.of(m.city, m.country, exclude);
+        let (n, shares) = without(
+            n[v],
+            shares.into_iter().map(|(p, s)| (p, s[v])).collect(),
+            drop,
+        );
         b.prior_n = n;
         for (p, s) in shares {
             if let Some(c) = cands.iter_mut().find(|c| c.place == p) {
                 c.prior = s;
             }
         }
-        if m.table == 0 {
+        if v == 0 && m.table == 0 {
             b.has_oa = self.oa.active[idx] > 0;
             for &(g, s) in self.oa.of(idx) {
                 if let Some(place) = self.gaz.index(g)
+                    && !gone(place as u32)
                     && let Some(c) = cands.iter_mut().find(|c| c.place == place as u32)
                 {
                     c.oa = s;
@@ -393,26 +550,33 @@ impl Ctx<'_> {
             }
         }
         let gaz = self.gaz;
-        let pop = |c: &PCand| (1.0 + gaz.population[c.place as usize].max(0) as f32).ln() / 16.0;
-        let named = |c: &PCand| f32::from(u8::from(c.named));
-        let mut cut = false;
-        for v in 0..2 {
-            let score = |c: &PCand| -> f32 {
-                named(c) + c.agree[v] + c.prior[v] + if v == 0 { c.oa } else { 0.0 } + pop(c)
-            };
-            let mut order: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].src[v]).collect();
-            order.sort_by(|&a, &x| {
-                score(&cands[x])
-                    .total_cmp(&score(&cands[a]))
-                    .then(cands[a].place.cmp(&cands[x].place))
-            });
-            cut |= order.len() > KEEP;
-            for &k in order.iter().take(KEEP) {
-                cands[k].sel[v] = true;
+        let score = |c: &PCand| -> f32 {
+            f32::from(u8::from(c.named))
+                + c.agree_m
+                + c.prior
+                + if v == 0 { c.oa } else { 0.0 }
+                + pop(gaz, c.place)
+        };
+        let mut order: Vec<usize> = (0..cands.len()).filter(|&k| cands[k].src).collect();
+        order.sort_by(|&a, &x| {
+            score(&cands[x])
+                .total_cmp(&score(&cands[a]))
+                .then(cands[a].place.cmp(&cands[x].place))
+        });
+        b.truncated = order.len() > KEEP;
+        for &k in order.iter().take(KEEP) {
+            cands[k].keep = true;
+        }
+        if with_own {
+            for &t in self.mentions.label(m) {
+                for &g in &self.ror.locations[t as usize] {
+                    if let Some(place) = self.gaz.index(g) {
+                        slot(&mut cands, place as u32).own = true;
+                    }
+                }
             }
         }
-        b.truncated = cut;
-        cands.retain(|c| c.sel[0] || c.sel[1]);
+        cands.retain(|c| c.keep || c.own);
         cands.sort_by_key(|c| c.place);
         if m.region != 0 {
             for c in cands.iter_mut() {
@@ -429,238 +593,308 @@ impl Ctx<'_> {
     }
 }
 
-pub fn options(b: &PBuilt, m: &Mention, gaz: &Gazetteer, internal: bool) -> Vec<Sparse> {
-    let v = usize::from(internal);
-    let g = m.group();
-    let mut out: Vec<Sparse> = Vec::with_capacity(b.cands.len() + 1);
-    let ln_n = (1.0 + b.prior_n[v]).ln();
-    for c in b.cands.iter().filter(|c| c.sel[v]) {
-        let mut x: Sparse = Vec::with_capacity(16);
-        let f = |i: usize, v: f32| (i as u16, v);
+pub fn features(
+    b: &PBuilt,
+    m: &Mention,
+    gaz: &Gazetteer,
+    internal: bool,
+    rows: &mut Vec<f32>,
+) -> [f32; DM] {
+    rows.clear();
+    let oa = !internal && b.has_oa;
+    let n = b.prior_n;
+    for c in &b.cands {
+        let mut x = [0.0f32; DC];
         for (k, bit) in [MAIN, PREFERRED, HISTORIC, COLLOQUIAL, SHORT]
             .iter()
             .enumerate()
         {
             if c.flags & bit != 0 {
-                x.push(f(P_FLAGS + k, 1.0));
+                x[P_FLAGS + k] = 1.0;
             }
         }
         if c.named {
-            x.push(f(P_NAMED, 1.0));
-            x.push(f(P_NAMES, (b.names as f32).ln()));
+            x[P_NAMED] = 1.0;
+            x[P_NAMES] = (b.names as f32).ln();
         }
         let p = c.place as usize;
-        if gaz.class[p] == 1 {
-            x.push(f(P_CLASS_A, 1.0));
+        x[P_CLASS_A] = f32::from(gaz.class[p]);
+        x[P_POP] = pop(gaz, c.place);
+        x[P_PRIOR] = c.prior;
+        x[P_LOGPRIOR] = ((c.prior * n + 1.0) / (n + 1.0)).ln();
+        x[P_PRIOR_N] = (1.0 + n).ln();
+        if oa {
+            x[P_OA] = c.oa;
+            x[P_LOGOA] = (c.oa + FLOOR).ln();
+            x[P_HAS_OA] = 1.0;
         }
-        x.push(f(
-            P_POP,
-            (1.0 + gaz.population[p].max(0) as f32).ln() / 16.0,
-        ));
-        if b.prior_n[v] > 0.0 {
-            x.push(f(P_PRIOR, c.prior[v]));
-            x.push(f(P_LOGPRIOR, (c.prior[v] + FLOOR).ln()));
-            if c.prior[v] == 0.0 {
-                x.push(f(P_UNSEEN, ln_n));
-            }
-        }
-        if !internal && b.has_oa {
-            x.push(f(P_OA, c.oa));
-            x.push(f(P_LOGOA, (c.oa + FLOOR).ln()));
-        }
-        if c.region {
-            x.push(f(P_REGION, 1.0));
-        } else if m.region != 0 {
-            x.push(f(P_REGION_MISS, 1.0));
-        }
-        out.push(x);
+        x[P_REGION] = f32::from(u8::from(c.region));
+        x[P_REGION_STATED] = f32::from(u8::from(m.region != 0));
+        x[P_AGREE] = c.agree_m;
+        rows.extend_from_slice(&x);
     }
-    let mut none: Sparse = vec![((P_NONE + g) as u16, 1.0), (P_NONE_PRIOR as u16, ln_n)];
-    if b.names > 0 {
-        none.push((P_NONE_NAMED as u16, 1.0));
+    let mut k = 0usize;
+    let mut best = 0.0f32;
+    for c in b.cands.iter().filter(|c| c.keep) {
+        k += 1;
+        best = best.max(c.agree_m);
     }
-    if !internal && b.has_oa {
-        none.push((P_NONE_OA as u16, 1.0));
+    let mut y = [0.0f32; DM];
+    y[Q_COUNT] = (1.0 + k as f32).ln();
+    y[Q_NAMES] = (1.0 + b.names as f32).ln();
+    y[Q_PRIOR_N] = (1.0 + n).ln();
+    if oa {
+        y[Q_OA] = 1.0;
     }
-    out.push(none);
-    out
+    y[Q_AGREE] = best;
+    y[Q_GROUP + m.group()] = 1.0;
+    y
 }
 
-pub fn agreement(b: &PBuilt, internal: bool) -> Vec<f64> {
-    let v = usize::from(internal);
-    let mut a: Vec<f64> = b
-        .cands
-        .iter()
-        .filter(|c| c.sel[v])
-        .map(|c| f64::from(c.agree[v]))
-        .collect();
+pub fn agreement(b: &PBuilt) -> Vec<f64> {
+    let mut a: Vec<f64> = b.cands.iter().map(|c| f64::from(c.agree)).collect();
     let s: f64 = a.iter().sum();
     let scale = if s > 1.0 { 1.0 / s } else { 1.0 };
     for x in a.iter_mut() {
         *x *= scale;
     }
     a.push((1.0 - s * scale).max(0.0));
+    a.push(0.0);
     a
 }
 
+#[derive(Clone)]
 pub struct Model {
-    pub weights: Vec<f64>,
+    pub scorer: Scorer,
     pub rho: f64,
     pub shift: [f64; GROUPS],
+    pub internal: bool,
 }
 
+pub struct Post {
+    pub p: Vec<f64>,
+    pub masked: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn posterior(
     b: &PBuilt,
     m: &Mention,
     gaz: &Gazetteer,
     model: &Model,
-    internal: bool,
-    labelled: bool,
-    with_org: bool,
-) -> Vec<f64> {
-    let opts = options(b, m, gaz, internal);
-    let mut u = crate::align::utilities(&opts, &model.weights);
-    if !labelled {
-        let k = u.len() - 1;
-        u[k] += model.shift[m.group()];
+    shifted: bool,
+    evidence: bool,
+    w: &mut Work,
+    rows: &mut Vec<f32>,
+) -> Post {
+    let ment = features(b, m, gaz, model.internal, rows);
+    let t = model.scorer.temperature;
+    let u: Vec<f64> = model
+        .scorer
+        .scores(rows, &ment, w)
+        .into_iter()
+        .map(|x| x / t)
+        .collect();
+    let k = b.cands.len();
+    let mut masked = u.clone();
+    for (j, c) in b.cands.iter().enumerate() {
+        if !c.keep {
+            masked[j] = f64::NEG_INFINITY;
+        }
     }
-    softmax(&mut u);
-    if with_org {
-        logit::evidence_posterior(&mut u, &agreement(b, internal), model.rho);
+    softmax(&mut masked);
+    let mut p = u;
+    if shifted {
+        p[k] += model.shift[m.group()];
     }
-    u
+    softmax(&mut p);
+    if evidence {
+        logit::evidence_posterior(&mut p, &agreement(b), model.rho);
+    }
+    Post { p, masked }
 }
 
-pub fn selected(b: &PBuilt, internal: bool) -> Vec<usize> {
-    let v = usize::from(internal);
-    (0..b.cands.len()).filter(|&k| b.cands[k].sel[v]).collect()
-}
-
-pub fn training_target(b: &mut PBuilt, truth: u32, knock: bool, internal: bool) -> usize {
-    if knock {
-        b.cands.retain(|c| c.place != truth);
-    }
-    let listed = selected(b, internal);
-    if knock {
-        return listed.len();
-    }
-    listed
-        .iter()
-        .position(|&k| b.cands[k].place == truth)
-        .unwrap_or(listed.len())
-}
-
-struct Trained {
-    fit: Fit,
-    rho: f64,
-    prior: f64,
-    shift: [f64; GROUPS],
-    shares: [f64; GROUPS],
-    unlisted: usize,
-}
-
-fn train(ctx: &Ctx, sample: &[u32], internal: bool, log: &Log) -> Trained {
+fn training_set(ctx: &Ctx, sample: &[u32], v: usize) -> (Set, usize, usize) {
     let rows = &ctx.mentions.rows;
-    let parts: Vec<(Data, usize, usize)> = sample
-        .par_chunks(1 << 16)
+    let parts: Vec<(Set, usize, usize)> = sample
+        .par_chunks(1 << 12)
         .map(|chunk| {
-            let mut d = Data::new();
+            let mut s = Set::new(DC, DM);
+            let mut feats = Vec::new();
             let mut knocked = 0;
-            let mut unlisted = 0;
+            let mut other = 0;
             for &i in chunk {
                 let m = &rows[i as usize];
                 let Some(truth) = ctx.target(m) else {
                     continue;
                 };
                 let knock = key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT);
-                let mut b = ctx.build(i as usize);
-                let t = training_target(&mut b, truth, knock, internal);
-                if !knock && t == selected(&b, internal).len() {
-                    unlisted += 1;
-                }
+                let b = ctx.build(i as usize, v, false, knock.then_some(truth));
+                let ment = features(&b, m, ctx.gaz, v == 1, &mut feats);
+                let k = b.cands.len();
+                let t = if knock {
+                    k
+                } else {
+                    b.cands
+                        .iter()
+                        .position(|c| c.place == truth)
+                        .unwrap_or(k + 1)
+                };
                 knocked += usize::from(knock);
-                d.push(&options(&b, m, ctx.gaz, internal), t);
+                other += usize::from(t == k + 1);
+                s.push(&feats, &ment, t, ctx.rho[i as usize][v]);
             }
-            (d, knocked, unlisted)
+            (s, knocked, other)
         })
         .collect();
-    let mut data = Data::new();
+    let mut set = Set::new(DC, DM);
     let mut knocked = 0;
-    let mut unlisted = 0;
-    for (d, k, u) in parts {
-        data.append(d);
+    let mut other = 0;
+    for (s, k, o) in parts {
+        set.append(s);
         knocked += k;
-        unlisted += u;
+        other += o;
     }
-    log.line(&format!(
-        "place {} model: {} samples, {} options, {knocked} knocked out, {unlisted} unlisted",
-        if internal { "internal" } else { "full" },
-        data.len(),
-        data.options()
-    ));
-    let fit = logit::fit(&data, DIM, LAMBDA);
-    log.line(&format!(
-        "fit: loss {:.5} after {} iterations",
-        fit.loss, fit.iterations
-    ));
-    let used: Vec<u32> = sample
-        .iter()
-        .copied()
-        .filter(|&i| ctx.target(&rows[i as usize]).is_some())
-        .collect();
-    let evidence: Vec<(f64, f64)> = (0..data.len())
-        .into_par_iter()
-        .filter(|&s| !key_hash(&rows[used[s] as usize], SALT_KNOCK).is_multiple_of(KNOCKOUT))
-        .map(|s| {
-            let p = data.probabilities(s, &fit.weights);
-            let b = ctx.build(used[s] as usize);
-            let a = agreement(&b, internal);
-            let dot: f64 = p.iter().zip(&a).map(|(x, y)| x * y).sum();
-            (dot, 1.0 / p.len() as f64)
-        })
-        .collect();
-    let rho = logit::em_reliability(&evidence);
-    Trained {
-        fit,
-        rho,
-        prior: knocked as f64 / data.len().max(1) as f64,
-        shift: [0.0; GROUPS],
-        shares: [0.0; GROUPS],
-        unlisted,
-    }
+    (set, knocked, other)
 }
 
-fn reestimate_prior(ctx: &Ctx, unlabelled: &[u32], t: &mut Trained, internal: bool) {
+struct Fitted {
+    model: Model,
+    losses: Vec<f64>,
+    samples: usize,
+    options: usize,
+    knocked: usize,
+    other: usize,
+    prior: f64,
+    shares: [f64; GROUPS],
+    nll: (f64, f64),
+    calibration_n: usize,
+}
+
+fn fit(
+    ctx: &Ctx,
+    sample: &[u32],
+    calib: &[u32],
+    unlabelled: &[u32],
+    v: usize,
+    log: &Log,
+) -> Fitted {
     let rows = &ctx.mentions.rows;
-    let model = Model {
-        weights: t.fit.weights.clone(),
-        rho: t.rho,
+    let (set, knocked, other) = training_set(ctx, sample, v);
+    let mut model = Model {
+        scorer: Scorer::new(DC, DM, SEED),
+        rho: 0.0,
         shift: [0.0; GROUPS],
+        internal: v == 1,
     };
-    let p: Vec<(usize, f64)> = unlabelled
-        .par_iter()
-        .map(|&i| {
-            let m = &rows[i as usize];
-            let b = ctx.build(i as usize);
-            let post = posterior(&b, m, ctx.gaz, &model, internal, true, false);
-            (m.group(), post[post.len() - 1])
+    model.scorer.standardise(&set);
+    let losses = model.scorer.fit(&set, EPOCHS, SEED);
+    let (samples, options) = (set.len(), set.options());
+    drop(set);
+    log.line(&format!(
+        "place {} model: {samples} samples, {options} options, {knocked} knocked out, {other} unlisted, losses {losses:?}",
+        if v == 1 { "internal" } else { "full" },
+    ));
+    let items: Vec<Scored> = calib
+        .par_chunks(1 << 12)
+        .flat_map_iter(|chunk| {
+            let mut w = Work::default();
+            let mut feats = Vec::new();
+            chunk
+                .iter()
+                .filter_map(|&i| {
+                    let m = &rows[i as usize];
+                    let truth = ctx.target(m)?;
+                    let b = ctx.build(i as usize, v, false, None);
+                    let ment = features(&b, m, ctx.gaz, v == 1, &mut feats);
+                    let k = b.cands.len();
+                    Some(Scored {
+                        u: model.scorer.scores(&feats, &ment, &mut w),
+                        target: b
+                            .cands
+                            .iter()
+                            .position(|c| c.place == truth)
+                            .unwrap_or(k + 1),
+                        weight: f64::from(ctx.rho[i as usize][v]),
+                    })
+                })
+                .collect::<Vec<Scored>>()
         })
         .collect();
-    for g in 0..GROUPS {
+    let t = temperature(&items);
+    let nll = (crate::mlp::nll(&items, 1.0), crate::mlp::nll(&items, t));
+    model.scorer.temperature = t;
+    let evidence: Vec<(f64, f64)> = sample
+        .par_chunks(1 << 12)
+        .flat_map_iter(|chunk| {
+            let mut w = Work::default();
+            let mut feats = Vec::new();
+            chunk
+                .iter()
+                .filter(|&&i| {
+                    let m = &rows[i as usize];
+                    ctx.target(m).is_some() && !key_hash(m, SALT_KNOCK).is_multiple_of(KNOCKOUT)
+                })
+                .map(|&i| {
+                    let m = &rows[i as usize];
+                    let b = ctx.build(i as usize, v, false, None);
+                    let post = posterior(&b, m, ctx.gaz, &model, false, false, &mut w, &mut feats);
+                    let a = agreement(&b);
+                    let dot: f64 = post.masked.iter().zip(&a).map(|(x, y)| x * y).sum();
+                    (dot, 1.0 / post.masked.len() as f64)
+                })
+                .collect::<Vec<(f64, f64)>>()
+        })
+        .collect();
+    model.rho = logit::em_reliability(&evidence);
+    let prior = knocked as f64 / samples.max(1) as f64;
+    let p: Vec<(usize, f64)> = unlabelled
+        .par_chunks(1 << 12)
+        .flat_map_iter(|chunk| {
+            let mut w = Work::default();
+            let mut feats = Vec::new();
+            chunk
+                .iter()
+                .map(|&i| {
+                    let m = &rows[i as usize];
+                    let b = ctx.build(i as usize, v, false, None);
+                    let post = posterior(&b, m, ctx.gaz, &model, false, false, &mut w, &mut feats);
+                    (m.group(), post.masked[b.cands.len()])
+                })
+                .collect::<Vec<(usize, f64)>>()
+        })
+        .collect();
+    let mut shares = [0.0; GROUPS];
+    for (g, (share, slot)) in shares.iter_mut().zip(model.shift.iter_mut()).enumerate() {
         let list: Vec<f64> = p.iter().filter(|x| x.0 == g).map(|x| x.1).collect();
-        if list.is_empty() {
-            continue;
+        if !list.is_empty() {
+            let (pi, shift) = logit::em_prior(&list, prior);
+            *share = pi;
+            *slot = shift;
         }
-        let (pi, shift) = logit::em_prior(&list, t.prior);
-        t.shares[g] = pi;
-        t.shift[g] = shift;
+    }
+    log.line(&format!(
+        "temperature {t:.4}, calibration log loss {:.5} -> {:.5}, org agreement rho {:.4}, none prior {prior:.4} -> {shares:?}",
+        nll.0, nll.1, model.rho
+    ));
+    Fitted {
+        model,
+        losses,
+        samples,
+        options,
+        knocked,
+        other,
+        prior,
+        shares,
+        nll,
+        calibration_n: items.len(),
     }
 }
 
 #[derive(Clone, Default)]
 struct Eval {
-    full: Groups,
-    internal: Groups,
+    weighted: [Groups; 2],
+    picked: [Groups; 2],
 }
 
 fn evaluate(ctx: &Ctx, models: &[Model; 2], held: &[u32]) -> Eval {
@@ -668,112 +902,192 @@ fn evaluate(ctx: &Ctx, models: &[Model; 2], held: &[u32]) -> Eval {
     held.par_chunks(1 << 12)
         .map(|chunk| {
             let mut e = Eval::default();
+            let mut w = Work::default();
+            let mut feats = Vec::new();
             for &i in chunk {
                 let m = &rows[i as usize];
                 let Some(truth) = ctx.target(m) else {
                     continue;
                 };
                 let keys = metric_keys(m);
-                let b = ctx.build(i as usize);
                 for (v, model) in models.iter().enumerate() {
-                    let pos = selected(&b, v == 1)
-                        .iter()
-                        .position(|&k| b.cands[k].place == truth);
-                    let p = posterior(&b, m, ctx.gaz, model, v == 1, true, false);
-                    let p_truth = pos.map_or(0.0, |j| p[j]);
-                    let (top, p_top) = p
+                    let b = ctx.build(i as usize, v, false, None);
+                    let post = posterior(&b, m, ctx.gaz, model, false, false, &mut w, &mut feats);
+                    let k = b.cands.len();
+                    let pos = b.cands.iter().position(|c| c.place == truth);
+                    let p_truth = pos.map_or(post.masked[k + 1], |j| post.masked[j]);
+                    let (top, p_top) = post
+                        .masked
                         .iter()
                         .enumerate()
                         .fold((0, -1.0), |a, (j, &x)| if x > a.1 { (j, x) } else { a });
-                    let g = if v == 0 { &mut e.full } else { &mut e.internal };
-                    g.add(&keys, p_top, pos == Some(top), p_truth);
+                    let correct = pos == Some(top);
+                    let weight = f64::from(ctx.rho[i as usize][v]);
+                    e.weighted[v].add(&keys, p_top, correct, p_truth, weight);
+                    if m.source == 0 {
+                        e.picked[v].add(&keys, p_top, correct, p_truth, 1.0);
+                    }
                 }
             }
             e
         })
-        .reduce(Eval::default, |a, b| Eval {
-            full: a.full.merge(b.full),
-            internal: a.internal.merge(b.internal),
+        .collect::<Vec<Eval>>()
+        .into_iter()
+        .fold(Eval::default(), |a, b| {
+            let [a0, a1] = a.weighted;
+            let [b0, b1] = b.weighted;
+            let [c0, c1] = a.picked;
+            let [d0, d1] = b.picked;
+            Eval {
+                weighted: [a0.merge(b0), a1.merge(b1)],
+                picked: [c0.merge(d0), c1.merge(d1)],
+            }
         })
 }
 
-type Row = (u32, f32, f32, u8, bool, f32, f32, f32, f32);
-
-struct Out {
-    cands: Vec<Row>,
-    p_none: [f32; 2],
-    top: Option<(u32, f32)>,
-    flags: u16,
-    eligible: bool,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PCandOut {
+    pub place: u32,
+    pub p: [f32; 2],
+    pub pm: [Option<f32>; 2],
+    pub sel: [bool; 2],
+    pub own: bool,
+    pub flags: u8,
+    pub named: bool,
+    pub agree: [f32; 2],
+    pub agree_m: [f32; 2],
+    pub prior: f32,
+    pub oa: f32,
 }
 
-fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Out {
+    pub cands: Vec<PCandOut>,
+    pub p_none: [f32; 2],
+    pub p_other: [f32; 2],
+    pub pm_none: [Option<f32>; 2],
+    pub pm_other: [Option<f32>; 2],
+    pub top: Option<(u32, f32)>,
+    pub flags: u16,
+    pub eligible: bool,
+    pub deviation: f64,
+}
+
+pub fn infer(ctx: &Ctx, models: &[Model; 2], idx: usize) -> Option<Out> {
     let m = &ctx.mentions.rows[idx];
     if m.city == 0 {
         return None;
     }
     let eligible = ctx.target(m).is_some();
-    let b = ctx.build(idx);
-    let full = posterior(&b, m, ctx.gaz, &models[0], false, eligible, true);
-    let internal = posterior(&b, m, ctx.gaz, &models[1], true, eligible, true);
-    let mut p = [vec![0.0f32; b.cands.len()], vec![0.0f32; b.cands.len()]];
-    for (v, post) in [&full, &internal].iter().enumerate() {
-        for (j, &c) in selected(&b, v == 1).iter().enumerate() {
-            p[v][c] = post[j] as f32;
+    let labelled = !ctx.mentions.label(m).is_empty();
+    let mut w = Work::default();
+    let mut feats = Vec::new();
+    let mut out = Out {
+        eligible,
+        ..Out::default()
+    };
+    let mut flags = 0u16;
+    for (v, model) in models.iter().enumerate() {
+        let b = ctx.build(idx, v, true, None);
+        let post = posterior(
+            &b, m, ctx.gaz, model, !eligible, labelled, &mut w, &mut feats,
+        );
+        let k = b.cands.len();
+        out.deviation = out.deviation.max((post.p.iter().sum::<f64>() - 1.0).abs());
+        if labelled {
+            out.deviation = out
+                .deviation
+                .max((post.masked.iter().sum::<f64>() - 1.0).abs());
+            out.pm_none[v] = Some(post.masked[k] as f32);
+            out.pm_other[v] = Some(post.masked[k + 1] as f32);
+        }
+        out.p_none[v] = post.p[k] as f32;
+        out.p_other[v] = post.p[k + 1] as f32;
+        for (j, c) in b.cands.iter().enumerate() {
+            let pos = match out.cands.iter().position(|x| x.place == c.place) {
+                Some(q) => q,
+                None => {
+                    out.cands.push(PCandOut {
+                        place: c.place,
+                        flags: c.flags,
+                        named: c.named,
+                        prior: c.prior,
+                        oa: c.oa,
+                        ..PCandOut::default()
+                    });
+                    out.cands.len() - 1
+                }
+            };
+            let e = &mut out.cands[pos];
+            e.p[v] = post.p[j] as f32;
+            e.sel[v] = true;
+            e.own |= c.own;
+            e.agree[v] = c.agree;
+            e.agree_m[v] = c.agree_m;
+            if labelled {
+                e.pm[v] = Some(post.masked[j] as f32);
+            }
+        }
+        if b.names > 0 {
+            flags |= E_NAMES;
+        }
+        if b.cands.iter().any(|c| c.agree > 0.0) {
+            flags |= E_ORG;
+        }
+        if b.prior_n > 0.0 {
+            flags |= E_PRIOR;
+        }
+        if b.has_oa {
+            flags |= E_OA;
+        }
+        if b.truncated {
+            flags |= E_TRUNCATED;
+        }
+        if b.cands.iter().any(|c| c.region) {
+            flags |= E_REGION;
         }
     }
-    let mut cands: Vec<_> = b
-        .cands
-        .iter()
-        .enumerate()
-        .map(|(j, c)| {
-            (
-                ctx.gaz.ids[c.place as usize],
-                p[0][j],
-                p[1][j],
-                c.flags,
-                c.named,
-                c.agree[0],
-                c.agree[1],
-                c.prior[0],
-                c.oa,
-            )
-        })
-        .collect();
-    cands.sort_by(|a, x| {
-        x.1.total_cmp(&a.1)
-            .then(x.2.total_cmp(&a.2))
-            .then(a.0.cmp(&x.0))
+    if labelled {
+        flags |= E_OWN;
+        for c in out.cands.iter_mut() {
+            for v in 0..2 {
+                if !c.sel[v] {
+                    c.pm[v] = Some(0.0);
+                }
+            }
+        }
+    }
+    out.cands.sort_by(|a, x| {
+        x.p[0]
+            .total_cmp(&a.p[0])
+            .then(x.p[1].total_cmp(&a.p[1]))
+            .then(a.place.cmp(&x.place))
     });
-    let mut flags = 0u16;
-    if b.names > 0 {
-        flags |= E_NAMES;
+    out.flags = flags;
+    out.top = out
+        .cands
+        .first()
+        .filter(|c| c.p[0] > 0.0)
+        .map(|c| (ctx.gaz.ids[c.place as usize], c.p[0]));
+    Some(out)
+}
+
+fn internal_part(o: &Out) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    let mut list: Vec<&PCandOut> = o.cands.iter().filter(|c| c.sel[1]).collect();
+    list.sort_by_key(|c| c.place);
+    for c in list {
+        v.push(u64::from(c.place));
+        v.push(u64::from(c.p[1].to_bits()));
+        v.push(c.pm[1].map_or(u64::MAX, |x| u64::from(x.to_bits())));
     }
-    if b.cands.iter().any(|c| c.agree[0] > 0.0) {
-        flags |= E_ORG;
+    for x in [o.p_none[1], o.p_other[1]] {
+        v.push(u64::from(x.to_bits()));
     }
-    if b.prior_n[0] > 0.0 {
-        flags |= E_PRIOR;
+    for x in [o.pm_none[1], o.pm_other[1]] {
+        v.push(x.map_or(u64::MAX, |y| u64::from(y.to_bits())));
     }
-    if b.has_oa {
-        flags |= E_OA;
-    }
-    if b.truncated {
-        flags |= E_TRUNCATED;
-    }
-    if b.cands.iter().any(|c| c.region) {
-        flags |= E_REGION;
-    }
-    Some(Out {
-        top: cands.first().filter(|c| c.1 > 0.0).map(|c| (c.0, c.1)),
-        cands,
-        p_none: [
-            full[full.len() - 1] as f32,
-            internal[internal.len() - 1] as f32,
-        ],
-        flags,
-        eligible,
-    })
+    v
 }
 
 fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writer) -> Result<()> {
@@ -813,8 +1127,26 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
             rows.iter().map(|m| source_name(m.source)),
         ),
         flags("eligible", outs.iter().map(|o| o.eligible).collect()),
+        opt_f32s(
+            "own_reliability",
+            items
+                .iter()
+                .map(|(i, _)| (!ms.label(&ms.rows[*i]).is_empty()).then(|| ctx.rho[*i][0]))
+                .collect(),
+        ),
+        opt_f32s(
+            "own_reliability_internal",
+            items
+                .iter()
+                .map(|(i, _)| (!ms.label(&ms.rows[*i]).is_empty()).then(|| ctx.rho[*i][1]))
+                .collect(),
+        ),
         u8s("fold", rows.iter().map(|m| fold(m.orcid) as u8).collect()),
         flags("holdout", rows.iter().map(|m| holdout(m.orcid)).collect()),
+        flags(
+            "calibration",
+            rows.iter().map(|m| calibration(m.orcid)).collect(),
+        ),
         u8s(
             "n_candidates",
             outs.iter().map(|o| o.cands.len() as u8).collect(),
@@ -828,9 +1160,27 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
             outs.iter().map(|o| o.top.map_or(0.0, |t| t.1)).collect(),
         ),
         f32s("p_none", outs.iter().map(|o| o.p_none[0]).collect()),
+        f32s("p_other", outs.iter().map(|o| o.p_other[0]).collect()),
         f32s(
             "p_none_internal",
             outs.iter().map(|o| o.p_none[1]).collect(),
+        ),
+        f32s(
+            "p_other_internal",
+            outs.iter().map(|o| o.p_other[1]).collect(),
+        ),
+        opt_f32s("p_none_masked", outs.iter().map(|o| o.pm_none[0]).collect()),
+        opt_f32s(
+            "p_other_masked",
+            outs.iter().map(|o| o.pm_other[0]).collect(),
+        ),
+        opt_f32s(
+            "p_none_masked_internal",
+            outs.iter().map(|o| o.pm_none[1]).collect(),
+        ),
+        opt_f32s(
+            "p_other_masked_internal",
+            outs.iter().map(|o| o.pm_other[1]).collect(),
         ),
         crate::table::u16s("evidence", outs.iter().map(|o| o.flags).collect()),
     ])?;
@@ -846,10 +1196,15 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
     let mut geo = Vec::with_capacity(total);
     let mut p = Vec::with_capacity(total);
     let mut pi = Vec::with_capacity(total);
+    let mut pm = Vec::with_capacity(total);
+    let mut pmi = Vec::with_capacity(total);
+    let mut own = Vec::with_capacity(total);
     let mut fl = Vec::with_capacity(total);
     let mut named = Vec::with_capacity(total);
     let mut agree = Vec::with_capacity(total);
     let mut agree_i = Vec::with_capacity(total);
+    let mut agree_m = Vec::with_capacity(total);
+    let mut agree_mi = Vec::with_capacity(total);
     let mut prior = Vec::with_capacity(total);
     let mut oa = Vec::with_capacity(total);
     for (k, o) in outs.iter().enumerate() {
@@ -859,15 +1214,20 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
             c_host.push(hosts[k]);
             c_table.push(TABLES[rows[k].table as usize]);
             rank.push(r as u8 + 1);
-            geo.push(c.0);
-            p.push(c.1);
-            pi.push(c.2);
-            fl.push(c.3);
-            named.push(c.4);
-            agree.push(c.5);
-            agree_i.push(c.6);
-            prior.push(c.7);
-            oa.push(c.8);
+            geo.push(ctx.gaz.ids[c.place as usize]);
+            p.push(c.p[0]);
+            pi.push(c.p[1]);
+            pm.push(c.pm[0]);
+            pmi.push(c.pm[1]);
+            own.push(c.own);
+            fl.push(c.flags);
+            named.push(c.named);
+            agree.push(c.agree[0]);
+            agree_i.push(c.agree[1]);
+            agree_m.push(c.agree_m[0]);
+            agree_mi.push(c.agree_m[1]);
+            prior.push(c.prior);
+            oa.push(c.oa);
         }
     }
     cw.push(vec![
@@ -879,10 +1239,15 @@ fn write_chunk(ctx: &Ctx, items: &[(usize, Out)], mw: &mut Writer, cw: &mut Writ
         u32s("geonameid", geo),
         f32s("p", p),
         f32s("p_internal", pi),
+        opt_f32s("p_masked", pm),
+        opt_f32s("p_masked_internal", pmi),
+        flags("own", own),
         u8s("name_flags", fl),
         flags("named", named),
         f32s("org_agreement", agree),
         f32s("org_agreement_internal", agree_i),
+        f32s("org_agreement_masked", agree_m),
+        f32s("org_agreement_masked_internal", agree_mi),
         f32s("prior_share", prior),
         f32s("oa_share", oa),
     ])?;
@@ -907,6 +1272,32 @@ fn institution_cities(path: &Path) -> Result<HashMap<u64, u32>> {
     Ok(out)
 }
 
+fn model_json(f: &Fitted) -> Value {
+    let mut shares = serde_json::Map::new();
+    for g in 0..GROUPS {
+        shares.insert(
+            Mention::group_name(g),
+            json!({"none_share": f.shares[g], "logit_shift": f.model.shift[g]}),
+        );
+    }
+    json!({
+        "scorer": f.model.scorer.json(),
+        "candidate_inputs": candidate_inputs(),
+        "mention_inputs": mention_inputs(),
+        "outputs": ["candidate score", "none score", "other score"],
+        "temperature": f.model.scorer.temperature,
+        "calibration_log_loss": {"before": f.nll.0, "after": f.nll.1, "n": f.calibration_n},
+        "epoch_losses": f.losses,
+        "org_agreement_rho": f.model.rho,
+        "training_none_prior": f.prior,
+        "unlabelled_none_prior": shares,
+        "samples": f.samples,
+        "options": f.options,
+        "knocked_out": f.knocked,
+        "truth_unlisted": f.other,
+    })
+}
+
 pub fn run(o: &Options) -> Result<()> {
     let log = Log::open(&o.log)?;
     let clock = Instant::now();
@@ -917,11 +1308,10 @@ pub fn run(o: &Options) -> Result<()> {
         *t = Instant::now();
     };
     let ror = Ror::load(&o.ror)?;
-    let mentions = mention::load(&o.snapshot, &ror, |s| log.line(s))?;
+    let mentions = mention::load(&o.snapshot, &ror, &HashMap::new(), |s| log.line(s))?;
     log.line(&format!("mentions: {}", mentions.rows.len()));
     lap("load_mentions", &mut t);
-    let org = read_org(&o.out, &mentions, &ror)?;
-    log.line(&format!("org candidates: {}", org.entries.len()));
+    let meta = read_meta(&o.out, &mentions)?;
     let keep: HashSet<u32> = ror.locations.iter().flatten().copied().collect();
     let gaz = Gazetteer::load(&o.geonames, &mentions.strings, &|g| keep.contains(&g), true)?;
     log.line(&format!(
@@ -941,167 +1331,219 @@ pub fn run(o: &Options) -> Result<()> {
         &map,
     )?;
     log.line(&format!("openalex city entries: {}", oa.entries.len()));
-    let empty = Prior::default();
-    let pre = Ctx {
+    let rows = &mentions.rows;
+    let empty_org = OrgPost::default();
+    let empty_prior = Prior::default();
+    let probe = Ctx {
         mentions: &mentions,
         ror: &ror,
         gaz: &gaz,
-        org: &org,
+        org: &empty_org,
         oa: &oa,
-        prior: &empty,
+        prior: &empty_prior,
+        rho: &meta.rho,
     };
-    let prior = Prior::build(&pre);
-    log.line(&format!(
-        "city prior: {} keys, {} entries",
-        prior.index.len(),
-        prior.entries.len()
-    ));
-    lap("load_evidence", &mut t);
-    let ctx = Ctx {
-        prior: &prior,
-        ..pre
+    let eligible: Vec<bool> = rows.par_iter().map(|m| probe.target(m).is_some()).collect();
+    let pick = |f: &(dyn Fn(usize, &Mention) -> bool + Sync), salt: u64| -> (usize, Vec<u32>) {
+        let pool: Vec<(u64, u32)> = rows
+            .par_iter()
+            .enumerate()
+            .filter(|(k, m)| f(*k, m))
+            .map(|(k, m)| (key_hash(m, salt), k as u32))
+            .collect();
+        (pool.len(), select(pool, SAMPLE))
     };
-    let rows = &mentions.rows;
-    let eligible: Vec<bool> = rows.par_iter().map(|m| ctx.target(m).is_some()).collect();
-    let pool: Vec<(u64, u32)> = rows
-        .par_iter()
-        .enumerate()
-        .filter(|(k, m)| eligible[*k] && !holdout(m.orcid))
-        .map(|(k, m)| (key_hash(m, SALT_SAMPLE), k as u32))
-        .collect();
-    let pool_size = pool.len();
-    let sample = select(pool, SAMPLE);
-    let un_pool: Vec<(u64, u32)> = rows
-        .par_iter()
-        .enumerate()
-        .filter(|(k, m)| m.city != 0 && !eligible[*k] && !holdout(m.orcid))
-        .map(|(k, m)| (key_hash(m, SALT_PRIOR), k as u32))
-        .collect();
-    let un_size = un_pool.len();
-    let unlabelled = select(un_pool, SAMPLE);
+    let (pool_size, sample) = pick(&|k, m| eligible[k] && !excluded(m.orcid), SALT_SAMPLE);
+    let (un_size, unlabelled) = pick(
+        &|k, m| m.city != 0 && !eligible[k] && !excluded(m.orcid),
+        SALT_PRIOR,
+    );
+    let (calib_size, calib) = pick(&|k, m| eligible[k] && calibration(m.orcid), SALT_CALIB);
     let held: Vec<u32> = rows
         .par_iter()
         .enumerate()
         .filter(|(k, m)| eligible[*k] && holdout(m.orcid))
         .map(|(k, _)| k as u32)
         .collect();
+    let check: Vec<u32> = {
+        let pool: Vec<(u64, u32)> = rows
+            .par_iter()
+            .enumerate()
+            .filter(|(k, m)| m.city != 0 && oa.active[*k] > 0)
+            .map(|(k, m)| (key_hash(m, SALT_CHECK), k as u32))
+            .collect();
+        select(pool, CHECK)
+    };
+    let mut need: Vec<u32> = sample
+        .iter()
+        .chain(&unlabelled)
+        .chain(&calib)
+        .chain(&held)
+        .chain(&check)
+        .copied()
+        .collect();
+    need.par_sort_unstable();
+    need.dedup();
     log.line(&format!(
-        "eligible pool {pool_size}, unlabelled pool {un_size}, held out {}",
-        held.len()
+        "eligible pool {pool_size}, sample {}; unlabelled pool {un_size}, sample {}; calibration pool {calib_size}, sample {}; held out {}; mentions needing org posteriors {}",
+        sample.len(),
+        unlabelled.len(),
+        calib.len(),
+        held.len(),
+        need.len()
     ));
-    let mut trained = Vec::new();
-    for internal in [false, true] {
-        let mut tr = train(&ctx, &sample, internal, &log);
-        reestimate_prior(&ctx, &unlabelled, &mut tr, internal);
-        log.line(&format!(
-            "rho {:.4}, none prior {:.4} -> {:?}",
-            tr.rho, tr.prior, tr.shares
-        ));
-        trained.push(tr);
-    }
+    let mut tuples: Vec<PriorTuple> = Vec::new();
+    let mut org = OrgPost::default();
+    let mut org_rows = 0u64;
+    stream(&o.out, &meta.counts, &ror, |range, post| {
+        org_rows += post.entries.len() as u64;
+        tuples.extend(prior_tuples(&mentions, &ror, &gaz, range.clone(), post));
+        let a = need.partition_point(|&x| (x as usize) < range.start);
+        let b = need.partition_point(|&x| (x as usize) < range.end);
+        for &i in &need[a..b] {
+            org.push(i as usize, post.of(i as usize));
+        }
+        Ok(())
+    })?;
+    let prior = Prior::from_tuples(tuples);
+    log.line(&format!(
+        "org candidates: {org_rows}, kept for samples {}; city prior: {} keys, {} entries",
+        org.entries.len(),
+        prior.index.len(),
+        prior.entries.len()
+    ));
+    lap("load_evidence", &mut t);
+    let ctx = Ctx {
+        mentions: &mentions,
+        ror: &ror,
+        gaz: &gaz,
+        org: &org,
+        oa: &oa,
+        prior: &prior,
+        rho: &meta.rho,
+    };
+    let fitted: Vec<Fitted> = (0..2)
+        .map(|v| fit(&ctx, &sample, &calib, &unlabelled, v, &log))
+        .collect();
     lap("fit", &mut t);
-    let models: [Model; 2] = [0, 1].map(|k| Model {
-        weights: trained[k].fit.weights.clone(),
-        rho: trained[k].rho,
-        shift: trained[k].shift,
-    });
+    let models: [Model; 2] = [fitted[0].model.clone(), fitted[1].model.clone()];
     let eval = evaluate(&ctx, &models, &held);
-    let held_distinct = distinct(&held, |i| {
-        let m = &rows[i as usize];
-        (m.orcid, m.form, m.city)
-    });
-    let eval_distinct = evaluate(&ctx, &models, &held_distinct);
     log.line(&format!(
-        "held out: full acc {:.4} ece {:.4}; internal acc {:.4} ece {:.4}",
-        eval.full.all.correct as f64 / eval.full.all.n.max(1) as f64,
-        eval.full.all.ece(),
-        eval.internal.all.correct as f64 / eval.internal.all.n.max(1) as f64,
-        eval.internal.all.ece(),
+        "held out (reliability-weighted): full acc {:.4} ece {:.4}; internal acc {:.4} ece {:.4}",
+        eval.weighted[0].all.accuracy(),
+        eval.weighted[0].all.ece(),
+        eval.weighted[1].all.accuracy(),
+        eval.weighted[1].all.ece(),
     ));
+    let (same, full_changed) = {
+        let empty = Oa::empty(rows.len());
+        let hidden = Ctx { oa: &empty, ..ctx };
+        check
+            .par_iter()
+            .map(|&i| {
+                let a = infer(&ctx, &models, i as usize);
+                let b = infer(&hidden, &models, i as usize);
+                (
+                    usize::from(a.as_ref().map(internal_part) == b.as_ref().map(internal_part)),
+                    usize::from(a != b),
+                )
+            })
+            .reduce(|| (0, 0), |x, y| (x.0 + y.0, x.1 + y.1))
+    };
+    let c3 = json!({
+        "mentions": check.len(),
+        "internal_identical": same,
+        "full_changed": full_changed,
+        "passed": same == check.len(),
+    });
+    log.line(&format!("openalex check: {c3}"));
     lap("evaluate", &mut t);
+    let base = Ctx {
+        mentions: &mentions,
+        ror: &ror,
+        gaz: &gaz,
+        org: &empty_org,
+        oa: &oa,
+        prior: &prior,
+        rho: &meta.rho,
+    };
+    drop(org);
     let mut mw = Writer::new(&o.out.join("place_mentions.parquet"));
     let mut cw = Writer::new(&o.out.join("place_candidates.parquet"));
     let mut coverage = Coverage::default();
     let mut coverage_internal = Coverage::default();
-    for start in (0..rows.len()).step_by(CHUNK) {
-        let range = start..(start + CHUNK).min(rows.len());
+    let mut deviation = 0.0f64;
+    stream(&o.out, &meta.counts, &ror, |range, post| {
+        let chunk = Ctx { org: post, ..base };
         let items: Vec<(usize, Out)> = range
             .into_par_iter()
-            .filter_map(|i| infer(&ctx, &models, i).map(|o| (i, o)))
+            .filter_map(|i| infer(&chunk, &models, i).map(|o| (i, o)))
             .collect();
         for (i, out) in &items {
             let m = &rows[*i];
             coverage.add(m, out.eligible, out.top.map_or(0.0, |x| x.1), out.p_none[0]);
-            let ti = out.cands.iter().map(|c| c.2).fold(0.0f32, f32::max);
+            let ti = out.cands.iter().map(|c| c.p[1]).fold(0.0f32, f32::max);
             coverage_internal.add(m, out.eligible, ti, out.p_none[1]);
+            deviation = deviation.max(out.deviation);
         }
-        write_chunk(&ctx, &items, &mut mw, &mut cw)?;
-    }
+        write_chunk(&chunk, &items, &mut mw, &mut cw)
+    })?;
     let mention_rows = mw.finish()?;
     let candidate_rows = cw.finish()?;
     lap("infer_write", &mut t);
-    let names = feature_names();
-    let model_json = |k: usize| -> Value {
-        let tr = &trained[k];
-        let mut w = serde_json::Map::new();
-        for (n, v) in names.iter().zip(&tr.fit.weights) {
-            w.insert(n.clone(), json!(v));
-        }
-        let mut shares = serde_json::Map::new();
-        for g in 0..GROUPS {
-            shares.insert(
-                Mention::group_name(g),
-                json!({"none_share": tr.shares[g], "logit_shift": tr.shift[g]}),
-            );
-        }
-        json!({
-            "weights": w,
-            "org_rho": tr.rho,
-            "training_none_prior": tr.prior,
-            "unlabelled_none_prior": shares,
-            "loss": tr.fit.loss,
-            "iterations": tr.fit.iterations,
-            "samples": tr.fit.samples,
-            "options": tr.fit.options,
-            "target_unlisted": tr.unlisted,
-        })
-    };
-    let kinds = ["by_group", "by_source", "by_country"];
+    let kinds = ["by_group", "by_source"];
+    let c2 = crate::align::exclusion_counts(
+        rows,
+        &[
+            ("training_sample", sample.as_slice()),
+            ("unlabelled_sample", unlabelled.as_slice()),
+        ],
+    );
     write_json(
         &o.out.join("place_model.json"),
         &json!({
             "release": o.release_name,
             "open_end_year": o.release,
             "scheme": {
-                "target": "own id resolves to one trusted active ROR record with a single location whose GeoNames names include the stated city",
-                "folds": "city-string prior is cross-fitted like the form share: a non-held-out mention uses only the other folds",
-                "holdout": "same persons as the organisation model; their mentions are left out of the city-string prior",
-                "knockout": format!("1/{KNOCKOUT}"),
-                "keep": format!("each model keeps at most {KEEP} named places; the internal model draws only on GeoNames names and organisation candidates with internal probability, without OpenAlex scores; place_candidates holds the union, a place outside a model's set has p 0 there"),
-                "lambda": LAMBDA,
+                "target": "the own id resolves to one active ROR record with a single location whose GeoNames names include the stated city; the label is weighted by the id's learned reliability from the organisation model (full or internal)",
+                "scorer": format!("each place gets a score from an MLP with two hidden layers of {} relu units over generic inputs (candidate_inputs); none and other get scores from an MLP with two hidden layers of {} units over mention-level summaries; listwise softmax, Adam with a fixed seed, {EPOCHS} epochs", crate::mlp::HIDDEN, crate::mlp::SMALL),
+                "org_agreement": "the scorer sees the organisation agreement of the masked organisation posterior (p_masked where the mention has an own id, p otherwise), for the full and the internal organisation output respectively; at inference a mention with an own id also takes the unmasked agreement as evidence with a reliability fitted by EM on the training sample",
+                "folds": "the city-string prior is cross-fitted like the form share: a contributing mention uses only the other folds",
+                "holdout": "same held-out and calibration persons as the organisation model; both are left out of the city-string prior and every fit; the calibration fold fits one temperature per model",
+                "knockout": format!("1/{KNOCKOUT} of training mentions lose their true place and target none; a truth that retrieval misses targets other"),
+                "prior_shift": "EM on mentions that are not eligible re-estimates the none prior per table and section after the temperature",
+                "keep": format!("each model keeps at most {KEEP} places by named + masked agreement + prior + OpenAlex share (full) + log population / 16, then adds the places of the own id's records at inference; the internal model draws only on GeoNames names and internal organisation probabilities, without OpenAlex; place_candidates holds the union, a place outside a model's set has p 0 there"),
+                "masked_columns": "p_masked and the masked none and other columns are the scorer's posteriors without the own-id evidence, for mentions with an own id",
             },
             "sizes": {
                 "mentions": mention_rows,
                 "candidates": candidate_rows,
+                "org_candidates_read": org_rows,
                 "eligible_pool": pool_size,
                 "unlabelled_pool": un_size,
+                "calibration_pool": calib_size,
                 "training_sample": sample.len(),
                 "unlabelled_sample": unlabelled.len(),
+                "calibration_sample": calib.len(),
                 "held_out": held.len(),
-                "held_out_distinct": held_distinct.len(),
             },
-            "full": model_json(0),
-            "internal": model_json(1),
+            "full": model_json(&fitted[0]),
+            "internal": model_json(&fitted[1]),
             "metrics": {
-                "held_out_full": eval.full.json(&kinds, TOP_COUNTRIES),
-                "held_out_internal": eval.internal.json(&kinds, TOP_COUNTRIES),
-                "held_out_distinct_full": eval_distinct.full.json(&kinds, TOP_COUNTRIES),
-                "held_out_distinct_internal": eval_distinct.internal.json(&kinds, TOP_COUNTRIES),
-                "ringgold_truth_full": eval.full.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
-                "ringgold_truth_internal": eval.internal.by.get(&(1, "RINGGOLD".to_owned())).map(|c| c.json(true)),
+                "held_out_full": eval.weighted[0].json(&kinds),
+                "held_out_internal": eval.weighted[1].json(&kinds),
+                "held_out_ror_picked_full": eval.picked[0].json(&kinds),
+                "held_out_ror_picked_internal": eval.picked[1].json(&kinds),
                 "coverage_full": coverage.json(),
                 "coverage_internal": coverage_internal.json(),
             },
+            "checks": {
+                "c1_max_abs_sum_minus_one": deviation,
+                "c2_excluded_persons": c2,
+                "c2_city_prior_excluded_contributors": prior.excluded_contributors,
+                "c3_openalex_hidden": c3,
+            },
+            "residuals": o.residuals,
             "timings": timings,
             "seconds": clock.elapsed().as_secs_f64(),
         }),
@@ -1117,7 +1559,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn place_knockout_targets_none_and_probabilities_sum_to_one() {
+    fn place_probabilities_sum_to_one_with_and_without_shift_and_evidence() {
         let gaz = Gazetteer {
             ids: vec![10, 20],
             country: vec![1, 1],
@@ -1126,21 +1568,23 @@ mod tests {
             population: vec![1000, 10],
             ..Gazetteer::default()
         };
-        let mut b = PBuilt {
+        let b = PBuilt {
             cands: vec![
                 PCand {
                     place: 0,
                     flags: MAIN,
                     named: true,
-                    agree: [0.75, 0.5],
-                    sel: [true; 2],
+                    agree: 0.75,
+                    agree_m: 0.5,
+                    keep: true,
                     ..PCand::default()
                 },
                 PCand {
                     place: 1,
                     named: true,
-                    agree: [0.5, 0.25],
-                    sel: [true, false],
+                    agree: 0.5,
+                    agree_m: 0.25,
+                    own: true,
                     ..PCand::default()
                 },
             ],
@@ -1151,22 +1595,46 @@ mod tests {
             city: 1,
             ..Mention::default()
         };
-        let a = agreement(&b, false);
+        let a = agreement(&b);
         assert!((a.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        let mut scorer = Scorer::new(DC, DM, 3);
+        for (k, p) in scorer.cand.params.iter_mut().enumerate() {
+            *p += (k % 7) as f32 / 64.0;
+        }
         let model = Model {
-            weights: vec![0.5; DIM],
+            scorer,
             rho: 0.75,
             shift: [0.25; GROUPS],
+            internal: false,
         };
-        for internal in [false, true] {
-            for labelled in [false, true] {
-                let p = posterior(&b, &m, &gaz, &model, internal, labelled, true);
-                assert_eq!(p.len(), if internal { 2 } else { 3 });
-                assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        let mut w = Work::default();
+        let mut feats = Vec::new();
+        for shifted in [false, true] {
+            for evidence in [false, true] {
+                let post = posterior(&b, &m, &gaz, &model, shifted, evidence, &mut w, &mut feats);
+                assert_eq!(post.p.len(), 4);
+                assert!((post.p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+                assert!((post.masked.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+                assert_eq!(post.masked[1], 0.0);
             }
         }
-        let t = training_target(&mut b, 0, true, false);
-        assert_eq!(t, 1);
-        assert!(b.cands.iter().all(|c| c.place != 0));
+    }
+
+    #[test]
+    fn streamed_org_posteriors_line_up_with_mentions() {
+        let mut post = OrgPost::default();
+        post.push(3, &[OrgEntry::default(); 2]);
+        post.push(7, &[]);
+        post.push(
+            9,
+            &[OrgEntry {
+                ror: 5,
+                ..OrgEntry::default()
+            }],
+        );
+        assert_eq!(post.of(3).len(), 2);
+        assert!(post.of(7).is_empty());
+        assert!(post.of(8).is_empty());
+        assert_eq!(post.of(9)[0].ror, 5);
     }
 }

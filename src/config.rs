@@ -14,6 +14,8 @@ pub struct Config {
     #[serde(rename = "ref")]
     pub reference: Reference,
     pub openalex: OpenAlex,
+    #[serde(default)]
+    pub align: Option<Align>,
     #[serde(skip)]
     pub sha256: String,
 }
@@ -43,6 +45,14 @@ pub struct Reference {
 pub struct OpenAlex {
     pub root: PathBuf,
     pub release: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Align {
+    pub embed: PathBuf,
+    #[serde(default)]
+    pub residuals: Vec<String>,
 }
 
 fn home(path: &Path) -> PathBuf {
@@ -132,6 +142,29 @@ impl Config {
             .get(..4)
             .and_then(|y| y.parse().ok())
             .with_context(|| format!("release {} does not start with a year", self.release))
+    }
+
+    pub fn embed_dir(&self) -> Option<PathBuf> {
+        self.align.as_ref().map(|a| home(&a.embed))
+    }
+
+    pub fn names_path(&self) -> PathBuf {
+        self.embed_dir()
+            .map(|d| d.join("inputs/org_name_map.parquet"))
+            .unwrap_or_default()
+    }
+
+    pub fn neighbours_path(&self) -> PathBuf {
+        self.embed_dir()
+            .map(|d| d.join("outputs/full/org_neighbours.parquet"))
+            .unwrap_or_default()
+    }
+
+    pub fn residuals(&self) -> Vec<String> {
+        self.align
+            .as_ref()
+            .map(|a| a.residuals.clone())
+            .unwrap_or_default()
     }
 
     pub fn evidence_dir(&self) -> PathBuf {

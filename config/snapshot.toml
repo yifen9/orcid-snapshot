@@ -26,3 +26,12 @@ ringgold = "~/Documents/data/wikidata/ringgold-ror-2026-12-06.csv"
 [openalex]
 root = "~/Documents/data/openalex"
 release = "2026-10-14"
+
+[align]
+embed = "~/Documents/data/orcid/embed/bge-m3/v2"
+residuals = [
+  "clarivate plc (GB): 6.3M peer-review mentions without an own id; ROR has Clarivate only in US (04fce1c40), so the GB mention goes to none",
+  "RINGGOLD 5993 on 4.5M elsevier inc (US) peer-review mentions crosswalks through Wikidata to Newcastle City Council (00ftam505); the crosswalk entry stays and the id's learned reliability (0.014) discounts it",
+  "secretaria municipal de educacao (BR): one name for every municipality's education office; only Sao Paulo's (00pjedz72) is in ROR, so these mentions go mostly to none",
+  "multi-campus names stated without the campus (national institute of technology IN, universidad de san buenaventura CO, mayo clinic US, university of illinois US): the posterior spreads over campuses and the old release's pick is one of them",
+]

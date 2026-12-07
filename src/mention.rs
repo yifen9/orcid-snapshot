@@ -31,6 +31,7 @@ pub const NO_SECTION: u8 = u8::MAX;
 pub const NO_SOURCE: u8 = u8::MAX;
 pub const NO_PUT: u64 = u64::MAX;
 pub const NO_YEAR: u16 = 0;
+pub const NO_ORG: u32 = u32::MAX;
 const CHUNK: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,7 +52,7 @@ pub struct Mention {
     pub end: u16,
     pub undated: bool,
     pub own: u32,
-    pub label: u32,
+    pub org: u32,
 }
 
 impl Mention {
@@ -91,7 +92,6 @@ pub struct Mentions {
     pub ids: Strings,
     pub forms: Vec<(u32, u16)>,
     pub owns: Vec<Own>,
-    pub labels: Vec<Vec<u32>>,
     pub odd_orcids: Vec<String>,
 }
 
@@ -108,65 +108,36 @@ impl Mentions {
     }
 
     pub fn label(&self, m: &Mention) -> &[u32] {
-        &self.labels[m.label as usize]
-    }
-
-    pub fn trusted_claim(&self, m: &Mention) -> bool {
-        self.label(m).len() == self.own(m).targets.len()
+        &self.owns[m.own as usize].targets
     }
 }
 
-pub fn trust(rows: &mut [Mention], owns: &[Own], ror: &Ror) -> Vec<Vec<u32>> {
-    let votes = rows
-        .par_iter()
-        .filter(|m| m.own != 0 && m.country != 0 && !holdout(m.orcid))
-        .fold(HashMap::new, |mut acc: HashMap<(u32, u32), [u64; 2]>, m| {
-            for &t in &owns[m.own as usize].targets {
-                let e = acc.entry((m.own, t)).or_default();
-                e[0] += 1;
-                e[1] += u64::from(ror.countries[t as usize].contains(&m.country));
-            }
-            acc
-        })
-        .reduce(HashMap::new, |mut a, b| {
-            for (k, v) in b {
-                let e = a.entry(k).or_default();
-                e[0] += v[0];
-                e[1] += v[1];
-            }
-            a
-        });
-    let trusted: Vec<Vec<u32>> = owns
-        .iter()
-        .enumerate()
-        .map(|(k, o)| {
-            o.targets
-                .iter()
-                .copied()
-                .filter(|&t| votes.get(&(k as u32, t)).is_none_or(|v| 2 * v[1] >= v[0]))
-                .collect()
-        })
-        .collect();
-    let mut labels: Vec<Vec<u32>> = vec![Vec::new()];
-    let mut index: HashMap<Vec<u32>, u32> = HashMap::new();
-    index.insert(Vec::new(), 0);
-    for m in rows.iter_mut() {
-        let set: Vec<u32> = trusted[m.own as usize]
-            .iter()
-            .copied()
-            .filter(|&t| m.country == 0 || ror.countries[t as usize].contains(&m.country))
-            .collect();
-        m.label = match index.get(&set) {
-            Some(&k) => k,
-            None => {
-                let k = labels.len() as u32;
-                index.insert(set.clone(), k);
-                labels.push(set);
-                k
-            }
-        };
+pub type Names = HashMap<String, u32>;
+
+pub fn name_key(country: &str, raw: &str) -> String {
+    format!("{}\u{1f}{raw}", country.trim())
+}
+
+pub fn load_names(path: &Path) -> Result<Names> {
+    let mut out: Names = HashMap::new();
+    if !path.exists() {
+        return Ok(out);
     }
-    labels
+    scan(path, &["raw", "country", "org_id"], |b| {
+        let raw = texts(b, "raw")?;
+        let cc = texts(b, "country")?;
+        let id = values::<arrow_array::types::UInt32Type>(b, "org_id")?;
+        for r in 0..b.num_rows() {
+            let (Some(name), true) = (text_at(raw, r), id.is_valid(r)) else {
+                continue;
+            };
+            let key = name_key(text_at(cc, r).unwrap_or(""), name);
+            let v = id.value(r);
+            out.entry(key).and_modify(|e| *e = (*e).min(v)).or_insert(v);
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 pub fn fold(orcid: u64) -> usize {
@@ -175,6 +146,14 @@ pub fn fold(orcid: u64) -> usize {
 
 pub fn holdout(orcid: u64) -> bool {
     (mix(orcid) >> 8) & 15 == 0
+}
+
+pub fn calibration(orcid: u64) -> bool {
+    (mix(orcid) >> 8) & 15 == 1
+}
+
+pub fn excluded(orcid: u64) -> bool {
+    (mix(orcid) >> 8) & 15 < 2
 }
 
 pub fn mix(x: u64) -> u64 {
@@ -203,6 +182,7 @@ struct Raw {
     start: u16,
     end: u16,
     undated: bool,
+    org: u32,
 }
 
 fn year(batch: &RecordBatch, name: &str, row: usize) -> Result<u16> {
@@ -222,7 +202,7 @@ fn source_code(text: &str) -> u8 {
     source_index(text).map_or(if text.is_empty() { NO_SOURCE } else { 254 }, |s| s as u8)
 }
 
-fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
+fn read_file(path: &Path, table: u8, names: &Names) -> Result<Vec<Raw>> {
     let mut out = Vec::new();
     let base: Vec<&str> = vec!["orcid", "put_code"];
     let cols: Vec<&str> = match table {
@@ -312,6 +292,10 @@ fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
                     field("disambiguation_source")?,
                 );
                 for k in 0..st.len() {
+                    let org = names
+                        .get(&name_key(opt(cc, k), opt(name, k)))
+                        .copied()
+                        .unwrap_or(NO_ORG);
                     out.push(Raw {
                         orcid: orcid.value(r).to_owned(),
                         put_code,
@@ -327,6 +311,7 @@ fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
                         start,
                         end,
                         undated,
+                        org,
                     });
                 }
                 continue;
@@ -337,14 +322,20 @@ fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
             } else {
                 NO_SECTION
             };
+            let raw_name = opt(texts(b, "org_name")?, r);
+            let raw_cc = opt(texts(b, "org_country")?, r);
+            let org = names
+                .get(&name_key(raw_cc, raw_name))
+                .copied()
+                .unwrap_or(NO_ORG);
             out.push(Raw {
                 orcid: orcid.value(r).to_owned(),
                 put_code,
                 host: NO_HOST,
                 table,
                 section,
-                name: norm(opt(texts(b, "org_name")?, r)),
-                country: country(opt(texts(b, "org_country")?, r)),
+                name: norm(raw_name),
+                country: country(raw_cc),
                 city: norm(opt(texts(b, "org_city")?, r)),
                 region: norm(opt(texts(b, "org_region")?, r)),
                 id: opt(texts(b, "disambiguated_id")?, r).trim().to_owned(),
@@ -352,6 +343,7 @@ fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
                 start,
                 end,
                 undated,
+                org,
             });
         }
         Ok(())
@@ -359,7 +351,12 @@ fn read_file(path: &Path, table: u8) -> Result<Vec<Raw>> {
     Ok(out)
 }
 
-pub fn load(root: &Path, ror: &Ror, mut progress: impl FnMut(&str)) -> Result<Mentions> {
+pub fn load(
+    root: &Path,
+    ror: &Ror,
+    names: &Names,
+    mut progress: impl FnMut(&str),
+) -> Result<Mentions> {
     let mut strings = Strings::new();
     let mut ids = Strings::new();
     let mut form_map: HashMap<(u32, u16), u32> = HashMap::new();
@@ -374,7 +371,7 @@ pub fn load(root: &Path, ror: &Ror, mut progress: impl FnMut(&str)) -> Result<Me
         for chunk in files.chunks(CHUNK) {
             let batches: Vec<Vec<Raw>> = chunk
                 .par_iter()
-                .map(|p| read_file(p, t as u8))
+                .map(|p| read_file(p, t as u8, names))
                 .collect::<Result<_>>()?;
             for raw in batches.into_iter().flatten() {
                 let orcid = match encode(&raw.orcid) {
@@ -427,21 +424,19 @@ pub fn load(root: &Path, ror: &Ror, mut progress: impl FnMut(&str)) -> Result<Me
                     end: raw.end,
                     undated: raw.undated,
                     own,
-                    label: 0,
+                    org: raw.org,
                 });
             }
         }
         progress(&format!("{table}: {} mentions so far", rows.len()));
     }
     owns[0].status = ABSENT;
-    let labels = trust(&mut rows, &owns, ror);
     Ok(Mentions {
         rows,
         strings,
         ids,
         forms,
         owns,
-        labels,
         odd_orcids,
     })
 }

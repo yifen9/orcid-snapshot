@@ -279,3 +279,7 @@ pub fn str_lists(name: &str, lists: &[Vec<String>]) -> Column {
         Arc::new(array),
     )
 }
+
+pub fn opt_f32s(name: &str, values: Vec<Option<f32>>) -> Column {
+    nullable::<Float32Type>(name, values)
+}
