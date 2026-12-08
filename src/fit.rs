@@ -3,7 +3,7 @@ use crate::logit::{self, Groups};
 use crate::mention::{GROUPS, Mention, Mentions, calibration, excluded, fold, holdout, key_hash};
 use crate::mlp::{Layout, Net, Scored, Set, Work, nll, ordered_sum, softmax, temperature};
 use crate::ror::SOURCES;
-use crate::trust::{self, Item, Trust};
+use crate::trust::{self, Decoys, Item, Trust};
 use anyhow::Result;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ pub const SALT_CALIB: u64 = 16;
 pub const SALT_CHECK: u64 = 32;
 pub const SALT_DROP: u64 = 64;
 pub const SALT_DECOY: u64 = 128;
+pub const SALT_NEAR: u64 = 256;
 const LOWEST: usize = 32;
 const LOWEST_MIN: u32 = 16;
 const BINS: usize = 16;
@@ -176,6 +177,19 @@ pub fn statistic<H, R>(b: &Built<H, R>, p: &[f64], label: &[(u32, f64)]) -> (f64
         .map(|x| *x.0)
         .fold(0.0, f64::max);
     (e.min(1.0), star)
+}
+
+pub fn near_label<H, R>(b: &Built<H, R>, label: &[(u32, f64)], h: u64) -> Option<Vec<(u32, f64)>> {
+    let free: Vec<u32> = b
+        .opts
+        .iter()
+        .copied()
+        .filter(|&o| !label.iter().any(|x| x.0 == o))
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    Some(vec![(free[(h % free.len() as u64) as usize], 1.0)])
 }
 
 pub fn target<H, R>(b: &Built<H, R>, label: &[(u32, f64)]) -> Vec<f32> {
@@ -372,7 +386,27 @@ pub struct Cells {
     pub first: Vec<Item>,
     pub decoys: Vec<u16>,
     pub first_decoys: Vec<u16>,
+    pub near: Vec<u16>,
+    pub first_near: Vec<u16>,
 }
+
+impl Cells {
+    pub fn decoys(&self) -> Decoys<'_> {
+        Decoys {
+            unrelated: &self.decoys,
+            near: &self.near,
+        }
+    }
+
+    pub fn first_decoys(&self) -> Decoys<'_> {
+        Decoys {
+            unrelated: &self.first_decoys,
+            near: &self.first_near,
+        }
+    }
+}
+
+type CellRow = (Item, Item, u16, u16, Option<u16>, Option<u16>);
 
 pub fn decoy_labels<P: Pass>(pass: &P, pool: &[u32]) -> Vec<Vec<(u32, f64)>> {
     let rows = &pass.mentions().rows;
@@ -406,7 +440,13 @@ fn cells<P: Pass>(
     meta: &[(u8, u32)],
 ) -> Cells {
     let rows = &pass.mentions().rows;
-    let all: Vec<(Item, Item, u16, u16)> = list
+    let near_cell = |b: &Built<_, _>, p: &[f64], label: &[(u32, f64)], h: u64| -> Option<u16> {
+        near_label(b, label, h).map(|n| {
+            let (e, o) = statistic(b, p, &n);
+            trust::cell(e, o)
+        })
+    };
+    let all: Vec<CellRow> = list
         .par_chunks(1 << 10)
         .zip(decoys.par_chunks(1 << 10))
         .flat_map_iter(|(chunk, ds)| {
@@ -423,14 +463,20 @@ fn cells<P: Pass>(
                     let p = theta(pass, v, model, &b, Some(s), &mut w);
                     let (e, o) = statistic(&b, &p, &label);
                     let (de, dout) = statistic(&b, &p, decoy);
-                    let (c, dc) = if aggs.is_empty() {
-                        (trust::cell(e, o), trust::cell(de, dout))
+                    let h = key_hash(m, SALT_NEAR);
+                    let nc = near_cell(&b, &p, &label, h);
+                    let (c, dc, nc1) = if aggs.is_empty() {
+                        (trust::cell(e, o), trust::cell(de, dout), nc)
                     } else {
                         let b1 = pass.build(i, v, Inputs::plain(&[]));
                         let p1 = theta(pass, v, model, &b1, Some(s), &mut w);
                         let (e1, o1) = statistic(&b1, &p1, &label);
                         let (d1, do1) = statistic(&b1, &p1, decoy);
-                        (trust::cell(e1, o1), trust::cell(d1, do1))
+                        (
+                            trust::cell(e1, o1),
+                            trust::cell(d1, do1),
+                            near_cell(&b1, &p1, &label, h),
+                        )
                     };
                     let source = meta[m.own as usize].0;
                     (
@@ -446,6 +492,8 @@ fn cells<P: Pass>(
                         },
                         trust::cell(de, dout),
                         dc,
+                        nc,
+                        nc1,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -456,12 +504,16 @@ fn cells<P: Pass>(
         first: Vec::with_capacity(all.len()),
         decoys: Vec::with_capacity(all.len()),
         first_decoys: Vec::with_capacity(all.len()),
+        near: Vec::with_capacity(all.len()),
+        first_near: Vec::with_capacity(all.len()),
     };
-    for (a, b, c, d) in all {
+    for (a, b, c, d, n, n1) in all {
         out.items.push(a);
         out.first.push(b);
         out.decoys.push(c);
         out.first_decoys.push(d);
+        out.near.extend(n);
+        out.first_near.extend(n1);
     }
     out
 }
@@ -779,8 +831,8 @@ pub fn fit<P: Pass>(
         model.shift = shift;
         let cs = cells(pass, v, &model, &u.pool, &decoys, &aggs, meta);
         let prev = model.trust.rho.clone();
-        model.trust = trust::fit(&cs.items, &cs.decoys, &prev, meta, SOURCES.len());
-        trust::fit_first(&mut model.trust, &cs.first, &cs.first_decoys);
+        model.trust = trust::fit(&cs.items, cs.decoys(), &prev, meta, SOURCES.len());
+        trust::fit_first(&mut model.trust, &cs.first, cs.first_decoys());
         w = weights(pass, v, &model, &u.train, &aggs);
         let mean_w = ordered_sum(&w.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>())
             / w.len().max(1) as f64;
@@ -858,8 +910,8 @@ pub fn fit<P: Pass>(
     model.shift = shift;
     let cs = cells(pass, v, &model, &u.pool, &decoys, &aggs, meta);
     let prev = model.trust.rho.clone();
-    model.trust = trust::fit(&cs.items, &cs.decoys, &prev, meta, SOURCES.len());
-    trust::fit_first(&mut model.trust, &cs.first, &cs.first_decoys);
+    model.trust = trust::fit(&cs.items, cs.decoys(), &prev, meta, SOURCES.len());
+    trust::fit_first(&mut model.trust, &cs.first, cs.first_decoys());
     drop(cs);
     say(&format!(
         "{} calibrated: temperature {t:.4}, objective {before:.5} -> {after:.5} over {} units, shift {:?}, source means {:?}",
@@ -1181,6 +1233,7 @@ mod tests {
     struct Toy {
         items: Vec<Item>,
         decoys: Vec<u16>,
+        near: Vec<u16>,
         meta: Vec<(u8, u32)>,
         cells: Vec<(u32, u16, f64)>,
     }
@@ -1207,16 +1260,21 @@ mod tests {
             );
         }
         let p = if j.is_multiple_of(16) {
-            vec![0.25, 0.5, 0.125, 0.125]
+            vec![0.25, 0.5, 0.125, 0.0625, 0.0625]
         } else {
-            vec![0.75, 0.125, 0.0625, 0.0625]
+            vec![0.75, 0.0625, 0.0625, 0.0625, 0.0625]
         };
-        (built(&[100 + own, 200 + own]), p, vec![(100 + own, 1.0)])
+        (
+            built(&[100 + own, 200 + own, 500 + own]),
+            p,
+            vec![(100 + own, 1.0)],
+        )
     }
 
     fn toy() -> Toy {
         let mut items = Vec::new();
         let mut decoys = Vec::new();
+        let mut near = Vec::new();
         let mut cells = Vec::new();
         for own in 1..=UNLISTED {
             for j in 0..64 {
@@ -1232,6 +1290,10 @@ mod tests {
                     cell: c,
                 });
                 decoys.push(trust::cell(de, dout));
+                if let Some(n) = near_label(&b, &label, u64::from(own) << 16 | u64::from(j)) {
+                    let (ne, nout) = statistic(&b, &p, &n);
+                    near.push(trust::cell(ne, nout));
+                }
                 cells.push((own, c, e));
             }
         }
@@ -1241,6 +1303,7 @@ mod tests {
         Toy {
             items,
             decoys,
+            near,
             meta,
             cells,
         }
@@ -1248,7 +1311,11 @@ mod tests {
 
     fn fitted(t: &Toy) -> Trust {
         let start = vec![0.875f64; t.meta.len()];
-        trust::fit(&t.items, &t.decoys, &start, &t.meta, 1)
+        let d = Decoys {
+            unrelated: &t.decoys,
+            near: &t.near,
+        };
+        trust::fit(&t.items, d, &start, &t.meta, 1)
     }
 
     #[test]
@@ -1257,7 +1324,7 @@ mod tests {
         let t = toy();
         let tr = fitted(&t);
         let nearby: Vec<&(u32, u16, f64)> = t.cells.iter().filter(|c| c.0 == NEARBY).collect();
-        assert!(nearby.iter().all(|c| c.2 > 0.0 && c.1 == 0));
+        assert!(nearby.iter().all(|c| c.2 > 0.0 && c.2 < 0.125));
         for c in &nearby {
             assert!(tr.w(c.0, c.1) < 0.125, "{}", tr.w(c.0, c.1));
         }
@@ -1265,7 +1332,7 @@ mod tests {
         let top: Vec<&(u32, u16, f64)> = t
             .cells
             .iter()
-            .filter(|c| c.0 <= CORRECT && c.1 == 1)
+            .filter(|c| c.0 <= CORRECT && c.2 > 0.5)
             .collect();
         assert!(!top.is_empty());
         for c in top {
@@ -1282,7 +1349,7 @@ mod tests {
         let t = toy();
         let tr = fitted(&t);
         let unlisted: Vec<&(u32, u16, f64)> = t.cells.iter().filter(|c| c.0 == UNLISTED).collect();
-        assert!(unlisted.iter().all(|c| c.2 == 0.0 && c.1 == 0));
+        assert!(unlisted.iter().all(|c| c.2 == 0.0));
         for c in unlisted {
             assert!(tr.w(c.0, c.1) < 0.125, "{}", tr.w(c.0, c.1));
         }
