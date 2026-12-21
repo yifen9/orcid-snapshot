@@ -12,6 +12,7 @@ mod mention;
 mod mlp;
 mod norm;
 mod oa;
+mod pack;
 mod pack_aln;
 mod pack_ext;
 mod place;
@@ -38,6 +39,43 @@ use std::path::PathBuf;
 struct Args {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, clap::Args)]
+struct PackageArgs {
+    #[arg(long, default_value = "config/snapshot.toml")]
+    config: PathBuf,
+    #[arg(long)]
+    release: Option<String>,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    parts: Vec<String>,
+    #[arg(long)]
+    sample: bool,
+}
+
+fn package_run(args: PackageArgs) -> Result<pack::Run> {
+    let config = Config::load(&args.config, args.release)?;
+    pool(&config, args.threads)?;
+    let out = args.out.unwrap_or_else(|| {
+        config.root().join("release").join(if args.sample {
+            format!("{}-sample", config.release)
+        } else {
+            config.release.clone()
+        })
+    });
+    Ok(pack::Run {
+        release: config.release.clone(),
+        source: config.out_dir(),
+        align: config.align_dir(),
+        union: config.evidence_dir().join("union"),
+        out,
+        parts: args.parts,
+        sample: args.sample,
+    })
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,44 +182,8 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         sample_shift: u32,
     },
-    PackExt {
-        #[arg(long, default_value = "config/snapshot.toml")]
-        config: PathBuf,
-        #[arg(long)]
-        release: Option<String>,
-        #[arg(long)]
-        threads: Option<usize>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        spill: Option<PathBuf>,
-        #[arg(long)]
-        source: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',', default_value = "works")]
-        sharded: Vec<String>,
-        #[arg(long)]
-        verify_only: bool,
-        #[arg(long)]
-        sample: bool,
-        #[arg(long)]
-        log: Option<PathBuf>,
-    },
-    PackAln {
-        #[arg(long, default_value = "config/snapshot.toml")]
-        config: PathBuf,
-        #[arg(long)]
-        release: Option<String>,
-        #[arg(long)]
-        threads: Option<usize>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',')]
-        parts: Vec<String>,
-        #[arg(long)]
-        verify: bool,
-        #[arg(long)]
-        sample: bool,
-    },
+    Package(PackageArgs),
+    VerifyPackage(PackageArgs),
 }
 
 fn pool(config: &Config, threads: Option<usize>) -> Result<()> {
@@ -367,80 +369,7 @@ fn main() -> Result<()> {
                 log: config.log_path("align-topic"),
             })
         }
-        Command::PackExt {
-            config,
-            release,
-            threads,
-            out,
-            spill,
-            source,
-            sharded,
-            verify_only,
-            sample,
-            log,
-        } => {
-            let config = Config::load(&config, release)?;
-            pool(&config, threads)?;
-            let task = if sample {
-                "pack-ext-sample"
-            } else {
-                "pack-ext"
-            };
-            let out = out.unwrap_or_else(|| {
-                let name = if sample {
-                    format!("{}-sample", config.release)
-                } else {
-                    config.release.clone()
-                };
-                config.root().join("release").join(name)
-            });
-            let spill = spill.unwrap_or_else(|| out.with_extension("pack-ext-spill"));
-            let report = out.with_extension("pack-ext-report.json");
-            let log = log.unwrap_or_else(|| config.log_path(task));
-            pack_ext::run(
-                &pack_ext::Options {
-                    source: source.unwrap_or_else(|| config.out_dir()),
-                    out,
-                    spill,
-                    sharded,
-                    sample,
-                },
-                verify_only,
-                &report,
-                &log,
-            )
-        }
-        Command::PackAln {
-            config,
-            release,
-            threads,
-            out,
-            parts,
-            verify,
-            sample,
-        } => {
-            let config = Config::load(&config, release)?;
-            pool(&config, threads)?;
-            let out = out.unwrap_or_else(|| {
-                config.root().join("release").join(if sample {
-                    format!("{}-sample", config.release)
-                } else {
-                    config.release.clone()
-                })
-            });
-            let options = pack_aln::Options {
-                align: config.align_dir(),
-                union: config.evidence_dir().join("union"),
-                log: pack_aln::side(&out).join(if verify { "verify.log" } else { "pack.log" }),
-                out,
-                parts,
-                sample,
-            };
-            if verify {
-                pack_aln::verify(&options)
-            } else {
-                pack_aln::pack(&options)
-            }
-        }
+        Command::Package(args) => pack::package(&package_run(args)?),
+        Command::VerifyPackage(args) => pack::verify(&package_run(args)?),
     }
 }

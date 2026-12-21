@@ -91,7 +91,13 @@ fn form_cols() -> Vec<Col> {
             "as in the source",
         ),
         col("section", DataType::Utf8, Enc::Dict, 19, "as in the source"),
-        col("text", DataType::Utf8, Enc::Dba, 22, "as in the source"),
+        col(
+            "text",
+            DataType::Utf8,
+            Enc::DeltaBytes,
+            22,
+            "as in the source",
+        ),
         col(
             "mentions",
             DataType::UInt32,

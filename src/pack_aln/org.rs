@@ -730,7 +730,7 @@ fn ror_cols() -> Vec<Col> {
     vec![col(
         "ror",
         DataType::Utf8,
-        Enc::Dba,
+        Enc::DeltaBytes,
         19,
         "ROR id; row i is code i",
     )]

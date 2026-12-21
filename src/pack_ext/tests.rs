@@ -1,5 +1,5 @@
 use super::codec::{
-    Elem, Templates, Tpl, de_list, decode_elem, encode_elem, encode_ts, format_ts, mix, nk_decode,
+    Elem, Templates, Tpl, de_list, decode_elem, encode_elem, encode_ts, format_ts, nk_decode,
     nk_encode, pack_orcid, ser_list, shard_of, unpack_orcid,
 };
 use super::dict::{DictBuilder, Lookup};
@@ -9,7 +9,8 @@ use super::transform::{
     add_members, decode, encode, private_expected, read_raw_elems,
 };
 use super::write::{Sink, read_parquet, spec as col_spec};
-use super::{Options, in_sample, pack, run};
+use super::{Options, in_sample, pack, verify};
+use crate::pack::mix;
 use crate::tables::{self, Row, RowStats, T, Value};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
@@ -903,15 +904,12 @@ fn a_rerun_skips_complete_files_and_rebuilds_missing_ones_byte_for_byte() {
         sample: false,
     };
     let log_path = dir.path().join("log");
-    let report_path = dir.path().join("report.json");
-    let verified = || -> serde_json::Value {
-        run(&o, true, &report_path, &log_path).expect("verify");
-        assert!(!o.spill.exists());
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&report_path).expect("report"))
-            .expect("json")["verify"]
-            .clone()
-    };
     let log = crate::io::Log::open(&log_path).expect("log");
+    let verified = || -> serde_json::Value {
+        let report = verify(&o, &log).expect("verify");
+        assert!(!o.spill.exists());
+        report
+    };
     pack(&o, &log).expect("first pack");
     let first = outputs(&o.out);
     assert!(first.contains_key("works-7.parquet") && first.contains_key("persons.parquet"));

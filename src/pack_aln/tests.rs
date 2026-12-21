@@ -7,6 +7,7 @@ use super::topic::{Trow, Vectors, permutation, segment};
 use super::union::{Pw, distinct_persons, distinct_years, topic_counts, work_attrs};
 use super::*;
 use crate::evidence::decode;
+use crate::mention::mix;
 
 fn values(n: usize, seed: u64) -> Vec<f64> {
     let mut x = seed;
@@ -353,7 +354,7 @@ fn a_sink_writes_every_encoding_across_row_groups_and_reads_back_equal() {
         col("c", DataType::Float32, Enc::Bss, 22, ""),
         col("d", DataType::Float32, Enc::Plain, 19, ""),
         col("e", DataType::Utf8, Enc::Dict, 19, ""),
-        col("f", DataType::Utf8, Enc::Dba, 22, ""),
+        col("f", DataType::Utf8, Enc::DeltaBytes, 22, ""),
         col("g", list_u32(), Enc::Dict, 19, ""),
         col("h", DataType::Boolean, Enc::Dict, 19, ""),
         col("i", DataType::UInt32, Enc::Plain, 19, ""),
@@ -552,7 +553,6 @@ fn options(dir: &Path) -> Options {
         union: dir.join("union"),
         out: dir.join("out"),
         parts: Vec::new(),
-        log: dir.join("log"),
         sample: false,
     }
 }
@@ -561,7 +561,7 @@ fn options(dir: &Path) -> Options {
 fn a_rerun_skips_finished_shards_and_assembles_one_file_with_shard_aligned_row_groups() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let o = options(dir.path());
-    let log = Log::open(&o.log).unwrap_or_else(|e| panic!("{e}"));
+    let log = Log::open(&dir.path().join("log")).unwrap_or_else(|e| panic!("{e}"));
     let layout = Layout {
         group: 4,
         page: 1 << 10,

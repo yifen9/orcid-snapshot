@@ -36,17 +36,14 @@ align-role *args:
 align-topic *args:
     cargo run --release --locked --quiet -- align-topic {{args}}
 
-pack-ext *args:
-    cargo run --release --locked --quiet -- pack-ext {{args}}
-
 align *args:
     just align-org {{args}}
     just align-place {{args}}
     just align-role {{args}}
     just align-topic {{args}}
 
-pack-aln *args:
-    cargo run --release --locked --quiet -- pack-aln {{args}}
+package *args:
+    cargo run --release --locked --quiet -- package {{args}}
 
-verify-aln *args:
-    cargo run --release --locked --quiet -- pack-aln --verify {{args}}
+verify-package *args:
+    cargo run --release --locked --quiet -- verify-package {{args}}

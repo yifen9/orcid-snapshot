@@ -1,6 +1,5 @@
 use super::spec::{CONTAINERS, Part, Rule, STORED, Table, Tr};
-use super::{BUCKETS, COPIED, Options, SAMPLE_SHIFT, SHARDS};
-use crate::io::write_json;
+use super::{BUCKETS, COPIED, Options, SHARDS};
 use anyhow::Result;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
@@ -152,7 +151,7 @@ fn arrow_columns(path: &std::path::Path, t: Option<&Table>) -> Result<Vec<Value>
         .collect())
 }
 
-pub fn write(o: &Options, tables: &[Table], files: &[Value]) -> Result<()> {
+pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value> {
     let size = |name: &str| -> Value {
         files
             .iter()
@@ -213,14 +212,10 @@ pub fn write(o: &Options, tables: &[Table], files: &[Value]) -> Result<()> {
         );
     }
     let containers = CONTAINERS.join(", ");
-    let fragment = json!({
-        "release": "2026-10",
-        "tool": format!("orcid-snapshot pack-ext {}", env!("GIT_REV")),
+    Ok(json!({
         "privacy": "given_names, family_name, credit_name and biography of persons are dropped; the tables person_emails, person_other_names and person_urls are not packed; source_name and assertion_origin_name are null on rows whose source_kind or assertion_origin_kind is 'orcid'. ORCID iDs, keywords, external ids and countries are kept.",
         "functions": {
-            "decode_orcid": "for a code c: d = c // 16 written as 15 decimal digits with leading zeros, k = c % 16; orcid = d[0:4] + '-' + d[4:8] + '-' + d[8:12] + '-' + d[12:15] + ('X' if k == 10 else str(k)); encoding is the inverse (first 15 digits as an integer times 16 plus the check digit, X = 10)",
             "format_ts": "a timestamp[ms, UTC] written as YYYY-MM-DDTHH:MM:SS.mmmZ with exactly three fraction digits (UTC)",
-            "splitmix64": "z = x + 0x9E3779B97F4A7C15; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31), all modulo 2^64",
             "nk": "normalized from nk: 0 null; 1 value; 2 value with A-Z mapped to a-z; 3 nx; 4 'arXiv:' + value; 5 value without its leading 'PMC'; 6 value[0:4] + '-' + value[4:8] (code points); 7 value with every '-' removed; 8 value stripped of leading and trailing U+0020, U+0009, U+000A, U+000C, U+000D, then A-Z mapped to a-z; codes 1, 2, 4..8 apply to a non-null value",
         },
         "external_id_element": {
@@ -229,20 +224,9 @@ pub fn write(o: &Options, tables: &[Table], files: &[Value]) -> Result<()> {
         },
         "group_members": "members of a groups row (orcid, section, group, subgroup), in package row order: section 'work' -> works rows with that orcid and group; 'funding' -> fundings; 'research-resource' -> research_resources; distinction, education, employment, invited-position, membership, qualification, service -> affiliations rows with that section and group; 'peer-review' with null subgroup -> peer_reviews rows with that orcid and group, each standing for the single element {type: 'peer-review', value: review_group_id, all other fields null}; 'peer-review' with subgroup s -> peer_reviews rows with that orcid, group and subgroup s and their external_ids",
         "containers": format!("the source table containers is not stored: each person has the rows (orcid, container, path, last_modified) for container in [{containers}] unless containers_x is non-null; path = '/' + orcid + '/' + ('address' for addresses, 'email' for emails, else container); last_modified comes from lm_emails, lm_other_names and lm_researcher_urls for emails, other-names and researcher-urls, and otherwise is the greatest (string order) non-null last_modified among the person's rows of the member table: addresses person_addresses, external-identifiers person_external_ids, keywords person_keywords, fundings fundings, peer-reviews peer_reviews, research-resources research_resources, works works, and affiliations with section distinction, education, employment, invited-position, membership, qualification, service for distinctions, educations, employments, invited-positions, memberships, qualifications, services; null when there is none"),
-        "layout": format!("one file per table except {} split into {SHARDS} shards by splitmix64(oid) & {}; packing used {BUCKETS} oid ranges internally, which leave no trace in the files; every parquet file: zstd per column as listed, row groups and data pages of up to 2^24 rows, data pages up to 64 MiB, dictionary pages up to 64 MiB, no statistics, no Arrow schema metadata", o.sharded.join(", "), SHARDS - 1),
-        "sample": if o.sample { json!(format!("persons whose ORCID code c has splitmix64(c) >> {SAMPLE_SHIFT} = 0 (1 in {}), with every row keyed by them; dictionaries and url templates are built from the sample; copied files describe the whole extraction", 1u64 << (64 - SAMPLE_SHIFT))) } else { Value::Null },
+        "layout": format!("one file per table except {} split into {SHARDS} shards by shard(oid); packing used {BUCKETS} oid ranges internally, which leave no trace in the files", o.sharded.join(", ")),
         "tables": tjson,
         "dictionaries": djson,
         "copied": COPIED.iter().map(|f| json!({"file": size(f), "rule": "byte-for-byte copy of the extraction output"})).collect::<Vec<_>>(),
-    });
-    let path = o.out.join("schema.json");
-    let mut root = match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
-    };
-    if !root.is_object() {
-        root = json!({});
-    }
-    root["extraction"] = fragment;
-    write_json(&path, &root)
+    }))
 }

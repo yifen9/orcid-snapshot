@@ -5,9 +5,7 @@ mod tests;
 mod topic;
 mod union;
 
-use crate::evidence::encode;
 use crate::io::{Log, write_bytes, write_json};
-use crate::mention::mix;
 use anyhow::{Context, Result, bail};
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_array::{
@@ -22,11 +20,11 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves,
 };
-use parquet::arrow::{ArrowSchemaConverter, ArrowWriter, ProjectionMask};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::basic::{Compression, ZstdLevel};
 use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::ParquetMetaDataReader;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
+use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use rayon::prelude::*;
 use serde_json::{Value, json};
@@ -36,16 +34,12 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const SHARDS: usize = 8;
-pub const DROP: f32 = 1.0 / 65536.0;
-pub const BOUND: f64 = 1.0 / 32768.0;
-pub const SUM: f64 = 1.0 / 4096.0;
-pub const GROUP: usize = 1 << 24;
-pub const PAGE: usize = 1 << 26;
+pub use crate::pack::{
+    BOUND, DROP, Enc, GROUP, PAGE, SHARDS, SUM, code, in_sample, r14, rest, shard, side,
+};
 pub const HUGE_GROUP: usize = 1 << 26;
 pub const HUGE_PAGE: usize = 1 << 28;
 pub const NONE: u64 = u64::MAX;
-pub const SAMPLE_BITS: u32 = 6;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -53,7 +47,6 @@ pub struct Options {
     pub union: PathBuf,
     pub out: PathBuf,
     pub parts: Vec<String>,
-    pub log: PathBuf,
     pub sample: bool,
 }
 
@@ -94,10 +87,6 @@ const PRIVATE: [&str; 9] = [
     "assertion_origin_name",
 ];
 
-pub fn sampled_code(code: u64) -> bool {
-    mix(code) >> (64 - SAMPLE_BITS) == 0
-}
-
 fn link(from: &Path, to: &Path) -> Result<()> {
     if to.symlink_metadata().is_ok() {
         return Ok(());
@@ -121,9 +110,7 @@ fn sample_file(files: &[PathBuf], dst: &Path, log: &Log) -> Result<()> {
     let cols: Vec<&str> = names.iter().map(|x| x.as_str()).collect();
     let parent = dst.parent().context("no parent")?;
     std::fs::create_dir_all(parent)?;
-    let mut name = dst.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let temporary = dst.with_file_name(name);
+    let temporary = crate::pack::temporary(dst);
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
         .build();
@@ -140,7 +127,7 @@ fn sample_file(files: &[PathBuf], dst: &Path, log: &Log) -> Result<()> {
             let c = codes(&b)?;
             filter(
                 &b,
-                &BooleanArray::from(c.iter().map(|&x| sampled_code(x)).collect::<Vec<bool>>()),
+                &BooleanArray::from(c.iter().map(|&x| in_sample(x)).collect::<Vec<bool>>()),
             )
         },
         |b| {
@@ -152,8 +139,7 @@ fn sample_file(files: &[PathBuf], dst: &Path, log: &Log) -> Result<()> {
         .into_inner()?
         .into_inner()
         .map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, dst)?;
+    crate::pack::commit(file, &temporary, dst)?;
     log.line(&format!("sampled {rows} rows into {}", dst.display()));
     Ok(())
 }
@@ -197,12 +183,6 @@ pub fn source(o: &Options, log: &Log) -> Result<Options> {
 
 pub const PARTS: [&str; 6] = ["org", "place", "topic", "role", "forms", "union"];
 
-pub fn side(out: &Path) -> PathBuf {
-    let mut name = out.file_name().unwrap_or_default().to_os_string();
-    name.push(".aln");
-    out.with_file_name(name)
-}
-
 fn chosen(o: &Options) -> Result<Vec<&'static str>> {
     if o.parts.is_empty() {
         return Ok(PARTS.to_vec());
@@ -219,9 +199,8 @@ fn chosen(o: &Options) -> Result<Vec<&'static str>> {
         .collect()
 }
 
-pub fn pack(o: &Options) -> Result<()> {
-    let log = Log::open(&o.log)?;
-    let o = &source(o, &log)?;
+pub fn pack(o: &Options, log: &Log) -> Result<()> {
+    let o = &source(o, log)?;
     for part in chosen(o)? {
         let marker = side(&o.out).join(format!("schema-{part}.json"));
         if marker.exists() {
@@ -230,29 +209,18 @@ pub fn pack(o: &Options) -> Result<()> {
         }
         log.line(&format!("pack {part}"));
         let doc = match part {
-            "org" => org::pack_org(o, &log)?,
-            "place" => org::pack_place(o, &log)?,
-            "topic" => topic::pack_topic(o, &log)?,
-            "role" => topic::pack_role(o, &log)?,
-            "forms" => forms::pack(o, &log)?,
-            _ => union::pack(o, &log)?,
+            "org" => org::pack_org(o, log)?,
+            "place" => org::pack_place(o, log)?,
+            "topic" => topic::pack_topic(o, log)?,
+            "role" => topic::pack_role(o, log)?,
+            "forms" => forms::pack(o, log)?,
+            _ => union::pack(o, log)?,
         };
         write_json(&marker, &doc)?;
         clean(o, part)?;
         log.line(&format!("packed {part}"));
     }
-    merge_schema(o)?;
-    log.line(&peak());
     Ok(())
-}
-
-fn peak() -> String {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap_or_default()
-        .lines()
-        .find(|l| l.starts_with("VmHWM"))
-        .map(|l| format!("peak resident {}", l.trim_start_matches("VmHWM:").trim()))
-        .unwrap_or_default()
 }
 
 fn clean(o: &Options, part: &str) -> Result<()> {
@@ -333,9 +301,8 @@ pub fn covered(rep: &mut Report, files: &[PathBuf], handled: &[&str]) -> Result<
     Ok(())
 }
 
-pub fn verify(o: &Options) -> Result<()> {
-    let log = Log::open(&o.log)?;
-    let o = &source(o, &log)?;
+pub fn verify(o: &Options, log: &Log) -> Result<u64> {
+    let o = &source(o, log)?;
     let mut failed = 0u64;
     let p = privacy(o)?;
     failed += p.failures();
@@ -344,12 +311,12 @@ pub fn verify(o: &Options) -> Result<()> {
     for part in chosen(o)? {
         log.line(&format!("verify {part}"));
         let reports = match part {
-            "org" => org::verify_org(o, &log)?,
-            "place" => org::verify_place(o, &log)?,
-            "topic" => topic::verify_topic(o, &log)?,
-            "role" => topic::verify_role(o, &log)?,
-            "forms" => forms::verify(o, &log)?,
-            _ => union::verify(o, &log)?,
+            "org" => org::verify_org(o, log)?,
+            "place" => org::verify_place(o, log)?,
+            "topic" => topic::verify_topic(o, log)?,
+            "role" => topic::verify_role(o, log)?,
+            "forms" => forms::verify(o, log)?,
+            _ => union::verify(o, log)?,
         };
         for r in &reports {
             failed += r.failures();
@@ -358,14 +325,10 @@ pub fn verify(o: &Options) -> Result<()> {
         let value: Vec<Value> = reports.iter().map(Report::json).collect();
         write_json(&side(&o.out).join(format!("verify-{part}.json")), &value)?;
     }
-    log.line(&peak());
-    if failed > 0 {
-        bail!("{failed} comparisons failed");
-    }
-    Ok(())
+    Ok(failed)
 }
 
-fn merge_schema(o: &Options) -> Result<()> {
+pub fn fragment(o: &Options) -> Result<Value> {
     let dir = side(&o.out);
     let mut tables = Vec::new();
     for part in PARTS {
@@ -377,22 +340,20 @@ fn merge_schema(o: &Options) -> Result<()> {
             }
         }
     }
-    write_json(
-        &o.out.join("schema-aln.json"),
-        &json!({
-            "conventions": conventions(o.sample),
-            "tables": tables,
-        }),
-    )
+    if tables.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(json!({
+        "conventions": conventions(),
+        "tables": tables,
+    }))
 }
 
-fn conventions(sample: bool) -> Value {
+fn conventions() -> Value {
     json!({
-        "sample": if sample { "persons with splitmix64(orcid code) >> 58 == 0 (1/64); role_forms, role_membership, role_clusters, the models, work_topics and the union text are whole" } else { "none" },
-        "orcid_code": "an ORCID iD dddd-dddd-dddd-dddc is stored as the u64 (the 15 digits read as one decimal number) * 16 + c, with check character X as 10; decode with digits = zfill(code // 16, 15), check = 'X' if code % 16 == 10 else str(code % 16), iD = digits[0:4]-digits[4:8]-digits[8:12]-digits[12:15]+check",
-        "shard": "shard(code) = splitmix64(code) & 7 with splitmix64(x): z = x + 0x9E3779B97F4A7C15; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31), all mod 2^64",
+        "orcid_code": "ORCID iDs are stored as codes, decoded with decode_orcid",
         "order": "every person-keyed table is ordered by shard 0..7 and, within a shard, by the row order of its source unless its keys note says otherwise; a table split into files name-<shard>.parquet holds one shard per file, a single-file table holds the shards one after another, each shard starting a new row group (rows_per_shard gives the counts); tables that share an alignment are aligned row by row and therefore shard by shard",
-        "rounding": "every floating-point column is rounded to nearest, ties to even, at 14 explicit mantissa bits and stored as float32: with b the float64 bits of the source value, b' = (b + 2^37 - 1 + ((b >> 38) & 1)) & ~(2^38 - 1), stored value float32(float64 from bits b'); zero stays zero, |stored - source| <= 2^-15 |source| for every value of magnitude at least 2^-135",
+        "rounding": "every floating-point column is rounded with round14",
         "remainder": "the other mass of a distribution (p_other columns, the topic_id null row of topic_candidates) is recomputed after rounding as max(1 - sum of the other rounded members of that distribution in float64, 0), stored as float32 without further rounding; the distribution then sums to 1 within float32 precision, except where the rounded members alone already exceed 1 (a member within 2^-16 of 1 rounds to 1), where the remainder is 0 and the sum is at most 1 + 2^-15; distributions without an other member (topic fields, role vectors, role_forms and role_membership p, weights) are the rounded members alone",
         "candidate_drop": "org and place candidate rows whose p, p_internal, p_masked and p_masked_internal are all below 2^-16 (null counts as below) are dropped; their mass enters the mention's p_other, p_other_internal, p_other_masked and p_other_masked_internal through the remainder rule; n_candidates keeps the source count and n_kept counts the stored rows",
         "labelled": "a mention is labelled when own_trust is not null; masked columns are null in the source exactly for unlabelled mentions, and for labelled mentions a stored null means equal to the named reference column",
@@ -412,27 +373,6 @@ pub fn measures(section: u8) -> Vec<usize> {
         .collect()
 }
 
-pub fn shard(code: u64) -> usize {
-    (mix(code) & (SHARDS as u64 - 1)) as usize
-}
-
-pub fn code(text: &str) -> Result<u64> {
-    encode(text).with_context(|| format!("malformed ORCID iD {text}"))
-}
-
-pub fn r14(x: f64) -> f32 {
-    if x == 0.0 || !x.is_finite() {
-        return x as f32;
-    }
-    let b = x.to_bits();
-    let lsb = (b >> 38) & 1;
-    f64::from_bits((b + (1u64 << 37) - 1 + lsb) & !((1u64 << 38) - 1)) as f32
-}
-
-pub fn rest(sum: f64) -> f32 {
-    (1.0 - sum).max(0.0) as f32
-}
-
 pub fn kept(p: [Option<f32>; 4]) -> bool {
     p.iter().any(|x| x.is_some_and(|v| v >= DROP))
 }
@@ -442,36 +382,6 @@ pub fn index(list: &[&str], text: &str) -> Result<u8> {
         .position(|x| *x == text)
         .map(|i| i as u8)
         .with_context(|| format!("unknown value {text}"))
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Enc {
-    Plain,
-    Bss,
-    Delta,
-    Dict,
-    Dba,
-}
-
-impl Enc {
-    fn name(self) -> &'static str {
-        match self {
-            Enc::Plain => "PLAIN",
-            Enc::Bss => "BYTE_STREAM_SPLIT",
-            Enc::Delta => "DELTA_BINARY_PACKED",
-            Enc::Dict => "RLE_DICTIONARY",
-            Enc::Dba => "DELTA_BYTE_ARRAY",
-        }
-    }
-
-    fn parquet(self) -> Encoding {
-        match self {
-            Enc::Plain | Enc::Dict => Encoding::PLAIN,
-            Enc::Bss => Encoding::BYTE_STREAM_SPLIT,
-            Enc::Delta => Encoding::DELTA_BINARY_PACKED,
-            Enc::Dba => Encoding::DELTA_BYTE_ARRAY,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -534,16 +444,6 @@ pub const HUGE: Layout = Layout {
     page: HUGE_PAGE,
 };
 
-fn base(layout: Layout) -> WriterPropertiesBuilder {
-    WriterProperties::builder()
-        .set_max_row_group_row_count(Some(layout.group))
-        .set_data_page_row_count_limit(layout.group)
-        .set_data_page_size_limit(layout.page)
-        .set_dictionary_page_size_limit(PAGE)
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_offset_index_disabled(true)
-}
-
 pub struct Sink {
     path: PathBuf,
     temporary: PathBuf,
@@ -568,36 +468,20 @@ impl Sink {
             .map(|c| Arc::new(Field::new(&c.name, c.dt.clone(), true)))
             .collect();
         let schema: SchemaRef = Arc::new(Schema::new(fields.clone()));
-        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
-        let mut props = base(layout);
-        for leaf in descriptor.columns() {
-            let path = leaf.path().clone();
-            let top = path.parts()[0].clone();
-            let c = cols
-                .iter()
+        let props = crate::pack::properties(&schema, layout.group, layout.page, |top| {
+            cols.iter()
                 .find(|c| c.name == top)
-                .with_context(|| format!("no column {top}"))?;
-            props = props.set_column_compression(
-                path.clone(),
-                Compression::ZSTD(ZstdLevel::try_new(c.level)?),
-            );
-            props = match c.enc {
-                Enc::Dict => props.set_column_dictionary_enabled(path, true),
-                e => props
-                    .set_column_dictionary_enabled(path.clone(), false)
-                    .set_column_encoding(path, e.parquet()),
-            };
-        }
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".tmp");
-        let temporary = path.with_file_name(name);
+                .map(|c| (c.enc, c.level))
+                .with_context(|| format!("no column {top}"))
+        })?;
+        let temporary = crate::pack::temporary(path);
         let file = File::create(&temporary)
             .with_context(|| format!("creating {}", temporary.display()))?;
         let writer = ArrowWriter::try_new_with_options(
             BufWriter::with_capacity(1 << 24, file),
             schema,
             ArrowWriterOptions::new()
-                .with_properties(props.build())
+                .with_properties(props)
                 .with_skip_arrow_metadata(true),
         )?;
         let (writer, factory) = writer.into_serialized_writer()?;
@@ -718,9 +602,7 @@ impl Sink {
             .into_inner()?
             .into_inner()
             .map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        std::fs::rename(&self.temporary, &self.path)
-            .with_context(|| format!("renaming to {}", self.path.display()))?;
+        crate::pack::commit(file, &self.temporary, &self.path)?;
         let bytes = std::fs::metadata(&self.path)?.len();
         Ok(Written {
             file: self
@@ -1179,15 +1061,13 @@ pub fn concat_files(inputs: &[PathBuf], dst: &Path, layout: Layout) -> Result<()
         .collect::<Result<_>>()?;
     let first = &opened.first().context("nothing to concatenate")?.1;
     let schema = first.file_metadata().schema_descr().root_schema_ptr();
-    let mut name = dst.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let temporary = dst.with_file_name(name);
+    let temporary = crate::pack::temporary(dst);
     let file =
         File::create(&temporary).with_context(|| format!("creating {}", temporary.display()))?;
     let mut writer = SerializedFileWriter::new(
         BufWriter::with_capacity(1 << 24, file),
         schema,
-        Arc::new(base(layout).build()),
+        Arc::new(crate::pack::layout(layout.group, layout.page).build()),
     )?;
     for ((f, meta), path) in opened.iter().zip(inputs) {
         if meta.file_metadata().schema_descr().root_schema()
@@ -1217,8 +1097,7 @@ pub fn concat_files(inputs: &[PathBuf], dst: &Path, layout: Layout) -> Result<()
         .into_inner()?
         .into_inner()
         .map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, dst).with_context(|| format!("renaming to {}", dst.display()))
+    crate::pack::commit(file, &temporary, dst)
 }
 
 pub fn assemble(o: &Options, log: &Log, t: &Table, notes: &[Value]) -> Result<Vec<Written>> {

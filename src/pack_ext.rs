@@ -9,7 +9,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-use crate::io::{Log, write_bytes, write_json};
+use crate::io::{Log, write_bytes};
 use anyhow::{Context, Result, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt16Type, UInt64Type};
@@ -20,7 +20,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use arrow_select::take::take_record_batch;
 use codec::{
-    Templates, Tpl, de_list, decode_elem, digest, encode_elem, mix, pack_orcid, ser_list, shard_of,
+    Templates, Tpl, de_list, decode_elem, digest, encode_elem, pack_orcid, ser_list, shard_of,
 };
 use dict::{DictBuilder, Lookup, Sealed, TemplateCounter};
 use rayon::prelude::*;
@@ -37,8 +37,7 @@ use write::{
 
 pub const BUCKETS: usize = 1 << 4;
 pub const VERIFY_BUCKETS: usize = 1 << 6;
-pub const SHARDS: usize = 1 << 3;
-pub const SAMPLE_SHIFT: u32 = 64 - 6;
+pub use crate::pack::{SHARDS, in_sample};
 const EMIT: usize = 1 << 16;
 const TITLE_GROUPS: usize = 1 << 2;
 
@@ -112,10 +111,6 @@ impl Options {
     fn marker(&self, table: &str) -> PathBuf {
         self.encoded().join(format!("{table}.schema.arrow"))
     }
-}
-
-pub fn in_sample(code: u64) -> bool {
-    mix(code) >> SAMPLE_SHIFT == 0
 }
 
 pub fn blocks(source: &Path) -> Result<Vec<String>> {
@@ -749,7 +744,7 @@ fn file_entry(o: &Options, name: &str) -> Result<Value> {
     }
 }
 
-pub fn pack(o: &Options, log: &Log) -> Result<Value> {
+pub fn pack(o: &Options, log: &Log) -> Result<()> {
     let started = Instant::now();
     let blocks = blocks(&o.source)?;
     let tables = spec::tables();
@@ -788,6 +783,26 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
             write_bytes(&path, &std::fs::read(o.source.join(f))?)?;
         }
     }
+    if o.encoded().exists() {
+        std::fs::remove_dir_all(o.encoded())?;
+    }
+    log.line(&format!(
+        "packed in {:.0}s",
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
+pub fn fragment(o: &Options) -> Result<Value> {
+    let tables = spec::tables();
+    let complete = tables.iter().all(|t| o.done(t.name))
+        && DICTIONARIES
+            .iter()
+            .all(|d| o.out.join(format!("{d}.parquet")).exists())
+        && COPIED.iter().all(|f| o.out.join(f).exists());
+    if !complete {
+        return Ok(Value::Null);
+    }
     let mut files = Vec::new();
     for d in DICTIONARIES {
         files.push(file_entry(o, &format!("{d}.parquet"))?);
@@ -803,27 +818,13 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
     for f in COPIED {
         files.push(file_entry(o, f)?);
     }
-    schema::write(o, &tables, &files)?;
-    if o.encoded().exists() {
-        std::fs::remove_dir_all(o.encoded())?;
-    }
-    log.line(&format!(
-        "packed in {:.0}s",
-        started.elapsed().as_secs_f64()
-    ));
-    Ok(json!({"files": files, "seconds": started.elapsed().as_secs_f64()}))
+    schema::fragment(o, &tables, &files)
 }
 
-pub fn run(o: &Options, verify_only: bool, report: &Path, log: &Path) -> Result<()> {
-    let log = Log::open(log)?;
-    let mut out = serde_json::Map::new();
-    if !verify_only {
-        out.insert("pack".to_owned(), pack(o, &log)?);
-    }
-    out.insert("verify".to_owned(), verify::run(o, &log)?);
-    write_json(report, &Value::Object(out))?;
+pub fn verify(o: &Options, log: &Log) -> Result<Value> {
+    let report = verify::run(o, log)?;
     if o.spill.exists() {
         std::fs::remove_dir_all(&o.spill)?;
     }
-    Ok(())
+    Ok(report)
 }

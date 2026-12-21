@@ -6,55 +6,10 @@ pub const LITERAL_URL: u16 = u16::MAX;
 pub const NK_ORDER: [u8; 7] = [1, 2, 4, 5, 6, 7, 8];
 pub const NK_LITERAL: u8 = 3;
 
-pub fn mix(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
+pub use crate::pack::{pack_orcid, unpack_orcid};
 
 pub fn shard_of(oid: u64, shards: usize) -> usize {
-    (mix(oid) & (shards as u64 - 1)) as usize
-}
-
-pub fn pack_orcid(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() != 19 {
-        return None;
-    }
-    let mut digits = 0u64;
-    for (k, &c) in b.iter().enumerate().take(18) {
-        if k % 5 == 4 {
-            if c != b'-' {
-                return None;
-            }
-        } else if c.is_ascii_digit() {
-            digits = digits * 10 + u64::from(c - b'0');
-        } else {
-            return None;
-        }
-    }
-    let check = match b[18] {
-        c @ b'0'..=b'9' => u64::from(c - b'0'),
-        b'X' => 10,
-        _ => return None,
-    };
-    Some(digits * 16 + check)
-}
-
-pub fn unpack_orcid(code: u64) -> String {
-    let d = format!("{:015}", code / 16);
-    let check = match code % 16 {
-        10 => 'X',
-        c => char::from(b'0' + c as u8),
-    };
-    format!(
-        "{}-{}-{}-{}{check}",
-        &d[0..4],
-        &d[4..8],
-        &d[8..12],
-        &d[12..15]
-    )
+    crate::pack::shard(oid) % shards
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

@@ -1087,7 +1087,6 @@ pub fn run(o: &Options, log: &Log) -> Result<Value> {
     let mut mine: Vec<String> = tables.iter().flat_map(|t| o.files(t.name)).collect();
     mine.extend(DICTIONARIES.iter().map(|n| format!("{n}.parquet")));
     mine.extend(COPIED.iter().map(|f| (*f).to_owned()));
-    mine.push("schema.json".to_owned());
     let mut files = BTreeMap::new();
     let mut total = 0u64;
     let mut private = Vec::new();

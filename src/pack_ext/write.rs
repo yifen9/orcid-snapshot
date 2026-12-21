@@ -12,8 +12,7 @@ use parquet::arrow::arrow_writer::{
     compute_leaves,
 };
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use rayon::prelude::*;
 use std::fs::File;
@@ -21,47 +20,10 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const ROW_GROUP: usize = 1 << 24;
-pub const PAGE: usize = 1 << 26;
+pub use crate::pack::{Enc, GROUP as ROW_GROUP, PAGE};
 pub const READ_BATCH: usize = 1 << 16;
 const BUFFER: usize = 1 << 20;
 const SPILL_BUFFER: usize = 1 << 18;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Enc {
-    Dict,
-    Plain,
-    Bss,
-    Delta,
-    DeltaLen,
-    DeltaBytes,
-    Rle,
-}
-
-impl Enc {
-    pub fn name(self) -> &'static str {
-        match self {
-            Enc::Dict => "RLE_DICTIONARY (fallback PLAIN)",
-            Enc::Plain => "PLAIN",
-            Enc::Bss => "BYTE_STREAM_SPLIT",
-            Enc::Delta => "DELTA_BINARY_PACKED",
-            Enc::DeltaLen => "DELTA_LENGTH_BYTE_ARRAY",
-            Enc::DeltaBytes => "DELTA_BYTE_ARRAY",
-            Enc::Rle => "RLE",
-        }
-    }
-
-    fn parquet(self) -> Encoding {
-        match self {
-            Enc::Dict | Enc::Plain => Encoding::PLAIN,
-            Enc::Bss => Encoding::BYTE_STREAM_SPLIT,
-            Enc::Delta => Encoding::DELTA_BINARY_PACKED,
-            Enc::DeltaLen => Encoding::DELTA_LENGTH_BYTE_ARRAY,
-            Enc::DeltaBytes => Encoding::DELTA_BYTE_ARRAY,
-            Enc::Rle => Encoding::RLE,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -89,34 +51,13 @@ pub fn spec(name: &str, code: &str) -> Spec {
 }
 
 pub fn properties(schema: &Schema, specs: &[Spec]) -> Result<WriterProperties> {
-    let descr = ArrowSchemaConverter::new().convert(schema)?;
-    let mut b = WriterProperties::builder()
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_data_page_size_limit(PAGE)
-        .set_dictionary_page_size_limit(PAGE)
-        .set_data_page_row_count_limit(ROW_GROUP)
-        .set_max_row_group_row_count(Some(ROW_GROUP))
-        .set_dictionary_enabled(false)
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(19)?));
-    for col in descr.columns() {
-        let path = col.path().clone();
-        let top = path.parts()[0].clone();
-        let s = specs
+    crate::pack::properties(schema, ROW_GROUP, PAGE, |top| {
+        specs
             .iter()
             .find(|s| s.name == top)
-            .with_context(|| format!("no encoding for column {top}"))?;
-        b = b.set_column_compression(
-            path.clone(),
-            Compression::ZSTD(ZstdLevel::try_new(s.level)?),
-        );
-        b = if s.enc == Enc::Dict {
-            b.set_column_dictionary_enabled(path, true)
-        } else {
-            b.set_column_dictionary_enabled(path.clone(), false)
-                .set_column_encoding(path, s.enc.parquet())
-        };
-    }
-    Ok(b.build())
+            .map(|s| (s.enc, s.level))
+            .with_context(|| format!("no encoding for column {top}"))
+    })
 }
 
 type FileSink = SerializedFileWriter<BufWriter<File>>;
@@ -156,9 +97,7 @@ impl Sink {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".tmp");
-        let temporary = path.with_file_name(name);
+        let temporary = crate::pack::temporary(path);
         let file = File::create(&temporary)
             .with_context(|| format!("creating {}", temporary.display()))?;
         let options = ArrowWriterOptions::new()
@@ -270,10 +209,7 @@ impl Sink {
             .into_inner()?
             .into_inner()
             .map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&self.temporary, &self.path)
-            .with_context(|| format!("renaming to {}", self.path.display()))?;
+        crate::pack::commit(file, &self.temporary, &self.path)?;
         Ok((self.rows, std::fs::metadata(&self.path)?.len()))
     }
 }
