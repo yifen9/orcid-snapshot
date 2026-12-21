@@ -9,7 +9,9 @@ publish = false
 anyhow = "1"
 arrow-array = "60"
 arrow-buffer = "60"
+arrow-ipc = { version = "60", features = ["zstd"] }
 arrow-schema = "60"
+arrow-select = "60"
 caseless = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"

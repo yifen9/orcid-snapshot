@@ -12,6 +12,7 @@ mod mention;
 mod mlp;
 mod norm;
 mod oa;
+mod pack_ext;
 mod place;
 mod record;
 mod refdata;
@@ -141,6 +142,28 @@ enum Command {
         hide: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
         sample_shift: u32,
+    },
+    PackExt {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        spill: Option<PathBuf>,
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',', default_value = "works")]
+        sharded: Vec<String>,
+        #[arg(long)]
+        verify_only: bool,
+        #[arg(long)]
+        sample: bool,
+        #[arg(long)]
+        log: Option<PathBuf>,
     },
 }
 
@@ -326,6 +349,49 @@ fn main() -> Result<()> {
                 sample_shift,
                 log: config.log_path("align-topic"),
             })
+        }
+        Command::PackExt {
+            config,
+            release,
+            threads,
+            out,
+            spill,
+            source,
+            sharded,
+            verify_only,
+            sample,
+            log,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            let task = if sample {
+                "pack-ext-sample"
+            } else {
+                "pack-ext"
+            };
+            let out = out.unwrap_or_else(|| {
+                let name = if sample {
+                    format!("{}-sample", config.release)
+                } else {
+                    config.release.clone()
+                };
+                config.root().join("release").join(name)
+            });
+            let spill = spill.unwrap_or_else(|| out.with_extension("pack-ext-spill"));
+            let report = out.with_extension("pack-ext-report.json");
+            let log = log.unwrap_or_else(|| config.log_path(task));
+            pack_ext::run(
+                &pack_ext::Options {
+                    source: source.unwrap_or_else(|| config.out_dir()),
+                    out,
+                    spill,
+                    sharded,
+                    sample,
+                },
+                verify_only,
+                &report,
+                &log,
+            )
         }
     }
 }

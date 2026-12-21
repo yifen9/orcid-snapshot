@@ -36,6 +36,9 @@ align-role *args:
 align-topic *args:
     cargo run --release --locked --quiet -- align-topic {{args}}
 
+pack-ext *args:
+    cargo run --release --locked --quiet -- pack-ext {{args}}
+
 align *args:
     just align-org {{args}}
     just align-place {{args}}
