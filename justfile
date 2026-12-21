@@ -41,3 +41,9 @@ align *args:
     just align-place {{args}}
     just align-role {{args}}
     just align-topic {{args}}
+
+pack-aln *args:
+    cargo run --release --locked --quiet -- pack-aln {{args}}
+
+verify-aln *args:
+    cargo run --release --locked --quiet -- pack-aln --verify {{args}}

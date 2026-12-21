@@ -10,6 +10,7 @@ anyhow = "1"
 arrow-array = "60"
 arrow-buffer = "60"
 arrow-schema = "60"
+arrow-select = "60"
 caseless = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
@@ -26,6 +27,7 @@ tar = { version = "0.4", default-features = false }
 toml = "1"
 unicode-normalization = "0.1"
 unicode-script = "0.5"
+zstd = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
