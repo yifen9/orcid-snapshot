@@ -12,6 +12,7 @@ mod mention;
 mod mlp;
 mod norm;
 mod oa;
+mod pack_aln;
 mod pack_ext;
 mod place;
 mod record;
@@ -164,6 +165,22 @@ enum Command {
         sample: bool,
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+    PackAln {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        parts: Vec<String>,
+        #[arg(long)]
+        verify: bool,
+        #[arg(long)]
+        sample: bool,
     },
 }
 
@@ -392,6 +409,38 @@ fn main() -> Result<()> {
                 &report,
                 &log,
             )
+        }
+        Command::PackAln {
+            config,
+            release,
+            threads,
+            out,
+            parts,
+            verify,
+            sample,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            let out = out.unwrap_or_else(|| {
+                config.root().join("release").join(if sample {
+                    format!("{}-sample", config.release)
+                } else {
+                    config.release.clone()
+                })
+            });
+            let options = pack_aln::Options {
+                align: config.align_dir(),
+                union: config.evidence_dir().join("union"),
+                log: pack_aln::side(&out).join(if verify { "verify.log" } else { "pack.log" }),
+                out,
+                parts,
+                sample,
+            };
+            if verify {
+                pack_aln::verify(&options)
+            } else {
+                pack_aln::pack(&options)
+            }
         }
     }
 }

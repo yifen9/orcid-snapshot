@@ -1034,6 +1034,7 @@ dependencies = [
  "toml",
  "unicode-normalization",
  "unicode-script",
+ "zstd",
 ]
 
 [[package]]
