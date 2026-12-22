@@ -55,6 +55,24 @@ def names_of(text):
     return [name for name in NAME_LIST.split(text.strip()) if name]
 
 
+def plain(name):
+    bad = not isinstance(name, str) or name in ("", ".", "..")
+    if bad or any(char in name for char in "/\\\0"):
+        raise ValueError("not a plain name: " + repr(name))
+    return name
+
+
+def file_names(value):
+    if isinstance(value, list):
+        return [name for item in value for name in file_names(item)]
+    if not isinstance(value, dict):
+        return []
+    names = [name for item in value.values() for name in file_names(item)]
+    if "file" in value and not isinstance(value["file"], dict):
+        names.append(value["file"])
+    return names
+
+
 def numpy_of(array, fill):
     return pc.fill_null(array, fill).to_numpy(zero_copy_only=False)
 
@@ -809,15 +827,19 @@ def parse_layout(entry):
     if re.search(r"\bstored\b", text):
         return {"kind": "stored"}
     form = re.fullmatch(
-        r"no key columns: within the same shard order, (?:mention i of (\w+)|(\w+) "
+        r"no key columns: within the same shard order, (?:mention i of (\w+)|\w+ "
         r"mention i) owns the next (\w+)\[i\] rows; (.+) repeat (?:the|that \w+) "
         r"mention's",
         text,
     )
     if form:
-        parent = form.group(1) or form.group(2) + "_mentions"
-        keys = names_of(form.group(4))
-        return {"kind": "owns", "parent": parent, "count": form.group(3), "keys": keys}
+        keys = names_of(form.group(3))
+        return {
+            "kind": "owns",
+            "parent": form.group(1),
+            "count": form.group(2),
+            "keys": keys,
+        }
     form = re.fullmatch(
         r"no key columns: in each shard, (\w+) row i owns the next (\w+)\[i\] rows and "
         r"gives their (.+)",
@@ -1015,6 +1037,7 @@ def parse_group_members(text):
                 "sections": re.findall(r"[\w-]+", form.group(1)),
                 "table": form.group(3),
                 "by_section": "that section" in rest,
+                "null": mode == "null subgroup",
                 "match": mode.startswith("subgroup"),
                 "single": single.groups() if single else None,
             }
@@ -1027,6 +1050,8 @@ class Package:
         self.path = path
         with open(os.path.join(path, "schema.json")) as handle:
             self.schema = json.load(handle)
+        for name in file_names(self.schema):
+            plain(name)
         self.extraction = self.schema["extraction"]
         self.conventions = self.schema["alignment"]["conventions"]
         self.entries = {}
@@ -1058,6 +1083,12 @@ class Package:
         ):
             self.deciders[own] = (table, column)
             self.deciders[other] = (table, column)
+        for name, layout in self.layouts.items():
+            if layout.get("parent", "") is None:
+                layout["parent"] = self.counting_parent(name, layout["count"])
+        tables = [entry["table"] for entry in self.schema["alignment"]["tables"]]
+        for name in list(self.files) + tables + self.table_names():
+            plain(name)
         self.plans = {}
         self.preloaded = {}
         self.frames = {}
@@ -1075,6 +1106,20 @@ class Package:
             if layout["kind"] not in ("dictionary", "follow"):
                 names.append(name)
         return names
+
+    def counting_parent(self, name, count):
+        named = re.compile(r"\b" + re.escape(name) + r"\b")
+        found = [
+            table
+            for table, entry in self.entries.items()
+            if any(
+                column["name"] == count and named.search(column.get("decode", ""))
+                for column in entry["columns"]
+            )
+        ]
+        if len(found) != 1:
+            raise ValueError(f"not one table counts the rows of {name}: {found}")
+        return found[0]
 
     def shard_of(self, codes):
         return splitmix64(codes) & U64(self.shard_mask)
@@ -1180,9 +1225,10 @@ class Package:
         spec = self.extraction["tables"][name]
         rules = {column["name"]: column.get("rule", "") for column in spec["columns"]}
         steps, lookups, known = [], [], set()
+        derived = {item["column"] for item in spec.get("derived", [])}
         for column in spec["columns"]:
             step = self.extraction_step(
-                column["name"], rules[column["name"]], known, lookups
+                column["name"], rules[column["name"]], derived, lookups
             )
             if step is not None:
                 steps.append(step)
@@ -1197,7 +1243,7 @@ class Package:
         self.plans[name] = plan
         return plan
 
-    def extraction_step(self, name, rule, known, lookups):
+    def extraction_step(self, name, rule, derived, lookups):
         elements = self.elements
         dictionaries = self.extraction["dictionaries"]
 
@@ -1263,11 +1309,6 @@ class Package:
         if form:
             out, literal, template, code, by = form.groups()
             return substitute_step(out, literal, template, chr(int(code, 16)), by)
-        form = re.fullmatch(
-            r"source (\w+), null on every row whose \w+ is '[^']*' \(.*\)", rule
-        )
-        if form:
-            return copy_step(form.group(1))
         if rule == (
             "list of encoded external-id elements, decoded element by element with the "
             "external_id_element rule; null and empty lists stay as they are"
@@ -1282,17 +1323,16 @@ class Package:
         if form:
             names = form.group(1, 2, 3)
             return member_reference_step(name, names, form.group(4), elements)
-        helpers = (
-            r"literal source .*",
-            r"bitmask \(null = 0\) of derived columns .*",
-            r"\w+ = null when bit \d+ of .*",
-            r"\w+ of the person's '[\w-]+' container row, as a timestamp \(.*\)",
-            r"null when the person's container rows follow the containers rule; .*",
-        )
-        if any(re.fullmatch(helper, rule) for helper in helpers):
-            return None
         if rule == "":
             return copy_step(name)
+        form = re.match(r"source (\w+), ", rule)
+        if form:
+            return copy_step(form.group(1))
+        form = re.match(r"(\w+) = ", rule)
+        if form is None:
+            return None
+        if form.group(1) in derived:
+            return None
         raise ValueError(f"unrecognised rule for {name}: {rule}")
 
     def extraction_tables(self, name, shard, codes, columns):
@@ -1394,13 +1434,15 @@ class Package:
         section, group, subgroup = keys[1:]
         decoded = self.member_tables(specs, chunk, code, bound, cursors, plans)
         members = []
-        for clause in clauses:
+        for index, clause in enumerate(clauses):
             table = decoded.get(clause["table"])
             if table is None or table.num_rows == 0:
                 continue
             if clause["by_section"]:
                 allowed = pa.array(clause["sections"])
                 table = table.filter(pc.is_in(table.column(section), value_set=allowed))
+            if clause["match"]:
+                table = table.filter(pc.is_valid(table.column(subgroup)))
             rows = table.num_rows
             if clause["single"] is not None:
                 kind_name, kind, value_name, value_column = clause["single"]
@@ -1423,15 +1465,14 @@ class Package:
             else:
                 sections = pa.repeat(pa.scalar(clause["sections"][0]), rows)
             if clause["match"]:
-                subgroups = pc.fill_null(
-                    pc.cast(table.column(subgroup), pa.int64()), -1
-                )
+                subgroups = pc.cast(table.column(subgroup), pa.int64())
             else:
-                subgroups = pa.repeat(pa.scalar(-1, pa.int64()), rows)
+                subgroups = pa.repeat(pa.scalar(0, pa.int64()), rows)
             code_column = plans[clause["table"]].code
             members.append(
                 pa.table(
                     {
+                        "clause": pa.repeat(pa.scalar(index, pa.int64()), rows),
                         "code": table.column(code_column),
                         "section": sections,
                         "group": pc.cast(table.column(group), pa.int64()),
@@ -1441,20 +1482,34 @@ class Package:
                     }
                 )
             )
-        return self.attach_members(chunk, code, members, keys)
+        return self.attach_members(chunk, code, members, keys, clauses)
 
-    def attach_members(self, chunk, code, members, keys):
+    def attach_members(self, chunk, code, members, keys, clauses):
         section, group, subgroup = keys[1:]
         rows = chunk.num_rows
-        names = ["code", "section", "group", "subgroup"]
+        names = ["clause", "code", "section", "group", "subgroup"]
+        sections = chunk.column(section).combine_chunks()
+        subgroups = chunk.column(subgroup).combine_chunks()
+        given = valid_of(subgroups)
+        chosen = np.full(rows, -1, dtype=np.int64)
+        for index, clause in enumerate(clauses):
+            allowed = pa.array(clause["sections"])
+            applies = numpy_of(pc.is_in(sections, value_set=allowed), False)
+            applies &= chosen < 0
+            if clause["null"]:
+                applies &= ~given
+            if clause["match"]:
+                applies &= given
+            chosen[applies] = index
+        matched = np.array([clause["match"] for clause in clauses] + [False])
+        own = numpy_of(pc.cast(subgroups, pa.int64()), 0)
         mine = pa.table(
             {
+                "clause": pa.array(chosen),
                 "code": chunk.column(code),
-                "section": chunk.column(section),
+                "section": sections,
                 "group": pc.cast(chunk.column(group), pa.int64()),
-                "subgroup": pc.fill_null(
-                    pc.cast(chunk.column(subgroup), pa.int64()), -1
-                ),
+                "subgroup": pa.array(np.where(matched[chosen], own, 0)),
                 "row": pa.array(np.arange(rows)),
             }
         )
@@ -1603,11 +1658,15 @@ class Package:
         entry = self.entries[name]
         paths = [self.full_path(item["file"]) for item in entry["files"]]
         if len(paths) > 1:
-            return (
-                [(paths[shard], None)]
-                if shard is not None
-                else [(p, None) for p in paths]
-            )
+            split = re.escape(name) + r"-(\d+)\.parquet"
+            owned = {
+                int(must(split, item["file"]).group(1)): path
+                for item, path in zip(entry["files"], paths)
+            }
+            if len(owned) != len(paths):
+                raise ValueError(f"{name} has two files for one shard")
+            chosen = sorted(owned) if shard is None else [shard]
+            return [(owned[k], None) for k in chosen]
         if entry.get("rows_per_shard") and shard is not None:
             groups = shard_row_groups(paths[0], entry["rows_per_shard"])
             return [(paths[0], groups[shard])]
@@ -1617,12 +1676,15 @@ class Package:
         parts = []
         for path, groups in self.shard_parts(name, shard):
             handle = pq.ParquetFile(path)
+            schema = handle.schema_arrow
             if groups is None:
                 parts.append(handle.read(columns=columns, use_threads=False))
             elif groups:
                 parts.append(
                     handle.read_row_groups(groups, columns=columns, use_threads=False)
                 )
+        if not parts:
+            return pa.schema([schema.field(c) for c in columns]).empty_table()
         return pa.concat_tables(parts)
 
     def frame(self, name, shard, columns):
@@ -1967,7 +2029,7 @@ class Package:
             listed = self.conventions[layout["map"]]
             ordered = list(listed)
             lengths = np.array([len(listed[s]) for s in ordered], dtype=np.int64)
-            position = numpy_of(pc.index_in(sections, value_set=pa.array(ordered)), 0)
+            position = section_positions(sections, ordered, layout["map"])
             counts = lengths[position]
             ends = np.cumsum(counts)
             firsts = np.concatenate([[0], np.cumsum(lengths)])[position]
@@ -2003,7 +2065,7 @@ class Package:
         tables = self.aligned_tables(name, None, None, plan, BATCH_ROWS >> 5)
         for batch in self.decode_stream(plan, tables):
             sections = batch.column(layout["section"])
-            position = numpy_of(pc.index_in(sections, value_set=pa.array(ordered)), 0)
+            position = section_positions(sections, ordered, layout["map"])
             counts = lengths[position] * bins
             total = int(counts.sum())
             repeat = np.repeat(np.arange(batch.num_rows), counts)
@@ -2092,6 +2154,13 @@ class Package:
             )
             return self.entries[follower]["rows"]
         return self.entries[name]["rows"]
+
+
+def section_positions(sections, ordered, listed):
+    position = pc.index_in(sections, value_set=pa.array(ordered))
+    if position.null_count:
+        raise ValueError(f"a section is not in conventions.{listed}")
+    return position.to_numpy(zero_copy_only=False)
 
 
 def list_step(out, names, instead):
