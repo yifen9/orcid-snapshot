@@ -19,6 +19,20 @@ pub const DROP: f32 = 1.0 / 65536.0;
 pub const BOUND: f64 = 1.0 / 32768.0;
 pub const SUM: f64 = 1.0 / 4096.0;
 
+pub const PRIVATE: [&str; 11] = [
+    "given_names",
+    "family_name",
+    "credit_name",
+    "other_names",
+    "biography",
+    "emails",
+    "email",
+    "urls",
+    "url_name",
+    "verification_date",
+    "primary",
+];
+
 pub const EXT: &str = "ext";
 pub const PARTS: [&str; 7] = [EXT, "org", "place", "topic", "role", "forms", "union"];
 

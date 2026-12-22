@@ -35,16 +35,6 @@ const CHUNK: usize = 1 << 16;
 #[cfg(test)]
 const CHUNK: usize = 1;
 const SHOWN: usize = 1 << 3;
-const PRIVATE: [&str; 8] = [
-    "given_names",
-    "family_name",
-    "credit_name",
-    "biography",
-    "email",
-    "url_name",
-    "verification_date",
-    "primary",
-];
 const DROPPED_TABLES: [&str; 3] = ["person_emails", "person_other_names", "person_urls"];
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
@@ -1191,7 +1181,7 @@ pub fn run(o: &Options, log: &Log) -> Result<Value> {
         total += bytes;
         if name.ends_with(".parquet") {
             for f in read_parquet_schema(&path)? {
-                if PRIVATE.contains(&f.as_str()) {
+                if crate::pack::PRIVATE.contains(&f.as_str()) {
                     private.push(format!("{name}:{f}"));
                 }
             }

@@ -77,18 +77,6 @@ const UNION_DIRS: [&str; 4] = [
     "person_first_year",
 ];
 const UNION_LINKS: [&str; 2] = ["work_topics", "summary.json"];
-const PRIVATE: [&str; 9] = [
-    "given_names",
-    "family_name",
-    "credit_name",
-    "other_names",
-    "emails",
-    "urls",
-    "biography",
-    "source_name",
-    "assertion_origin_name",
-];
-const SOURCE_NAMES: [&str; 2] = ["source_name", "assertion_origin_name"];
 
 fn link(from: &Path, to: &Path) -> Result<()> {
     if to.symlink_metadata().is_ok() {
@@ -269,13 +257,12 @@ fn privacy(o: &Options) -> Result<Report> {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "parquet") {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let ext = crate::pack_ext::owns(&name);
             let meta = ParquetMetaDataReader::new().parse_and_finish(&File::open(&path)?)?;
             let schema = meta.file_metadata().schema_descr();
-            let clean = schema.columns().iter().all(|c| {
-                let top = c.path().parts()[0].as_str();
-                !PRIVATE.contains(&top) || (ext && SOURCE_NAMES.contains(&top))
-            });
+            let clean = schema
+                .columns()
+                .iter()
+                .all(|c| !crate::pack::PRIVATE.contains(&c.path().parts()[0].as_str()));
             r.fact(&format!("no_private_columns_in_{name}"), clean);
         } else if path.is_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();

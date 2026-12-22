@@ -114,15 +114,6 @@ impl Options {
     }
 }
 
-pub fn owns(file: &str) -> bool {
-    let stem = file.strip_suffix(".parquet").unwrap_or(file);
-    let table = match stem.rsplit_once('-') {
-        Some((t, k)) if k.parse::<usize>().is_ok() => t,
-        _ => stem,
-    };
-    SOURCES.contains(&table) || DICTIONARIES.contains(&table) || COPIED.contains(&file)
-}
-
 pub fn blocks(source: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(source.join("persons"))? {
