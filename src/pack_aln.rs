@@ -286,7 +286,7 @@ fn privacy(o: &Options) -> Result<Report> {
             };
             r.fact(
                 &format!("no_local_path_in_{name}"),
-                !crate::pack::local(&text),
+                !crate::pack::local(&text, &o.roots),
             );
         }
     }

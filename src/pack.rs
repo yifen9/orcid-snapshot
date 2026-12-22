@@ -166,12 +166,15 @@ pub fn portable(raw: &[u8], roots: &[PathBuf]) -> Vec<u8> {
     out
 }
 
-pub fn local(raw: &[u8]) -> bool {
-    let home = std::env::var_os("HOME")
-        .map(|h| h.into_encoded_bytes())
-        .filter(|h| !h.is_empty());
-    raw.windows(2).any(|w| w == b"\"/")
-        || home.is_some_and(|h| raw.windows(h.len()).any(|w| w == h.as_slice()))
+pub fn local(raw: &[u8], roots: &[PathBuf]) -> bool {
+    let home = std::env::var_os("HOME").map(|h| h.into_encoded_bytes());
+    let named = roots
+        .iter()
+        .map(|r| r.as_os_str().as_encoded_bytes())
+        .chain(home.as_deref())
+        .filter(|p| !p.is_empty())
+        .any(|p| raw.windows(p.len()).any(|w| w == p));
+    named || raw.windows(2).any(|w| w == b"\"/")
 }
 
 pub fn side(out: &Path) -> PathBuf {
@@ -335,8 +338,9 @@ mod tests {
             String::from_utf8_lossy(&shipped),
             r#"{"out": "orcid/2026-10", "topics": "openalex/2026-10-14/topics.parquet", "note": "a/b"}"#
         );
-        assert!(local(raw));
-        assert!(!local(&shipped));
-        assert!(local(&portable(br#"{"x": "/elsewhere/file"}"#, &roots)));
+        assert!(local(raw, &roots));
+        assert!(!local(&shipped, &roots));
+        assert!(local(br#"{"x": "/elsewhere/file"}"#, &roots));
+        assert!(local(br#"{"x": "reading /d/data/orcid/2026-10"}"#, &roots));
     }
 }
