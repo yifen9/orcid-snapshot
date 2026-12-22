@@ -339,8 +339,24 @@ pub fn read_parquet(path: &Path, columns: Option<&[&str]>) -> Result<RecordBatch
 pub fn parquet_batches(
     path: &Path,
 ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
+    parquet_columns(path, None)
+}
+
+pub fn parquet_columns(
+    path: &Path,
+    columns: Option<&[String]>,
+) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    Ok(ParquetRecordBatchReaderBuilder::try_new(file)?
-        .with_batch_size(READ_BATCH)
-        .build()?)
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let builder = match columns {
+        Some(cs) => {
+            let mask = parquet::arrow::ProjectionMask::columns(
+                builder.parquet_schema(),
+                cs.iter().map(String::as_str),
+            );
+            builder.with_projection(mask)
+        }
+        None => builder,
+    };
+    Ok(builder.with_batch_size(READ_BATCH).build()?)
 }

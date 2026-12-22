@@ -255,6 +255,87 @@ pub fn load_cands(path: &Path, value: &[&str], s: usize) -> Result<Cands> {
     })
 }
 
+pub struct CandRuns<'a> {
+    pull: Pull<'a, (Vec<Run>, RecordBatch)>,
+    runs: VecDeque<Run>,
+    rows: VecDeque<RecordBatch>,
+    buffered: usize,
+    schema: Option<SchemaRef>,
+    ended: bool,
+}
+
+impl<'a> CandRuns<'a> {
+    pub fn new(path: &Path, value: &'a [&'a str], s: usize) -> Result<Self> {
+        let mut cols: Vec<&str> = KEY_COLS.to_vec();
+        for c in value {
+            if !cols.contains(c) {
+                cols.push(c);
+            }
+        }
+        Ok(Self {
+            pull: Pull::new(&[path.to_path_buf()], &cols, move |b| {
+                let (r, keep) = cand_runs(&b, s)?;
+                let order: Vec<usize> = value
+                    .iter()
+                    .map(|c| b.schema().index_of(c))
+                    .collect::<Result<_, _>>()?;
+                Ok((r, filter(&b.project(&order)?, &keep)?))
+            })?,
+            runs: VecDeque::new(),
+            rows: VecDeque::new(),
+            buffered: 0,
+            schema: None,
+            ended: false,
+        })
+    }
+
+    fn fill(&mut self, k: usize) -> Result<()> {
+        while !self.ended && (self.runs.len() <= k || self.schema.is_none()) {
+            let Some((r, b)) = self.pull.next()? else {
+                self.ended = true;
+                break;
+            };
+            for x in r {
+                match self.runs.back_mut() {
+                    Some(last) if last.key == x.key => {
+                        last.total += x.total;
+                        last.kept += x.kept;
+                        for (a, d) in last.dropped.iter_mut().zip(x.dropped) {
+                            *a += d;
+                        }
+                    }
+                    _ => self.runs.push_back(x),
+                }
+            }
+            self.schema.get_or_insert_with(|| b.schema());
+            self.buffered += b.num_rows();
+            self.rows.push_back(b);
+        }
+        Ok(())
+    }
+
+    pub fn take(&mut self, k: usize) -> Result<Cands> {
+        self.fill(k)?;
+        let runs: Vec<Run> = self.runs.drain(..k.min(self.runs.len())).collect();
+        let kept: usize = runs.iter().map(|r| r.kept as usize).sum();
+        let parts = front(&mut self.rows, &mut self.buffered, kept);
+        let schema = self.schema.clone().context("no candidate rows")?;
+        Ok(Cands {
+            runs,
+            rows: concat_batches(&schema, &parts)?,
+        })
+    }
+
+    pub fn rest(&mut self) -> Result<Vec<Run>> {
+        while !self.ended {
+            self.fill(self.runs.len())?;
+            self.rows.clear();
+            self.buffered = 0;
+        }
+        Ok(self.runs.drain(..).collect())
+    }
+}
+
 pub struct Dist {
     pub none: [Vec<Option<f32>>; 4],
     pub other: [Vec<Option<f32>>; 4],
@@ -1285,7 +1366,7 @@ pub fn check_dist(
     m: &RecordBatch,
     c: &Cands,
     keys: &[Key],
-) -> Result<()> {
+) -> Result<bool> {
     let n_cand = prim::<UInt8Type>(m, "n_candidates")?;
     let mut dropped: Vec<[f64; 4]> = vec![[0.0; 4]; keys.len()];
     let mut src_kept = vec![0u8; keys.len()];
@@ -1303,10 +1384,6 @@ pub fn check_dist(
             r += 1;
         }
     }
-    mrep.fact(
-        "candidate_runs_follow_mentions",
-        aligned && r == c.runs.len(),
-    );
     mrep.exact(
         "n_kept_matches_drop_rule",
         n_kept.iter().copied(),
@@ -1354,7 +1431,7 @@ pub fn check_dist(
         }
         mrep.within(&format!("sum_{}", P[v]), "|sum - 1| <= 2^-12", devs, SUM);
     }
-    Ok(())
+    Ok(aligned && r == c.runs.len())
 }
 
 fn labels(pm: &RecordBatch, n_kept: &[u8]) -> Result<(Vec<bool>, Vec<bool>)> {
@@ -1375,136 +1452,180 @@ pub fn verify_org(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let ror = read_ror(o)?;
     let mut mr = Report::new("org_mentions");
     let mut cr = Report::new("org_candidates");
-    let mut pm_reader = Reader::new(
-        vec![file_path(&o.out, "org_mentions")],
-        &names(&org_m_cols()),
-    )?;
-    let mut pc_reader = Reader::new(
-        vec![file_path(&o.out, "org_candidates")],
-        &names(&org_c_cols()),
-    )?;
+    let mut pkg = Package {
+        mentions: Reader::new(
+            vec![file_path(&o.out, "org_mentions")],
+            &names(&org_m_cols()),
+        )?,
+        candidates: Reader::new(
+            vec![file_path(&o.out, "org_candidates")],
+            &names(&org_c_cols()),
+        )?,
+    };
     covered(&mut mr, &[src(o, "org_mentions")], &ORG_M)?;
     let mut cand_cols = KEY_COLS.to_vec();
     cand_cols.extend(ORG_C);
     covered(&mut cr, &[src(o, "org_candidates")], &cand_cols)?;
     for s in 0..SHARDS {
-        let m = load_shard(&[src(o, "org_mentions")], &ORG_M, s)?;
-        let k = keys(&m)?;
-        let c = load_cands(&src(o, "org_candidates"), &ORG_C, s)?;
-        let pm = pm_reader.take(m.num_rows())?;
-        let nk = nkept(&pm)?;
-        let total: usize = nk.iter().map(|&x| x as usize).sum();
-        let pc = pc_reader.take(total)?;
-        mr.source_rows += m.num_rows() as u64;
-        mr.package_rows += pm.num_rows() as u64;
-        cr.source_rows += c.runs.iter().map(|r| u64::from(r.total)).sum::<u64>();
-        cr.package_rows += pc.num_rows() as u64;
-        cr.dropped += c
-            .runs
+        let mut msrc = Rows::shard(&[src(o, "org_mentions")], &ORG_M, s)?;
+        let mut cands = CandRuns::new(&src(o, "org_candidates"), &ORG_C, s)?;
+        let mut aligned = true;
+        while let Some(m) = msrc.next_batch()? {
+            if m.num_rows() == 0 {
+                continue;
+            }
+            aligned &= verify_org_rows(&m, &mut cands, &mut pkg, &ror, s, &mut mr, &mut cr)?;
+        }
+        let left = cands.rest()?;
+        cr.source_rows += left.iter().map(|r| u64::from(r.total)).sum::<u64>();
+        cr.dropped += left
             .iter()
             .map(|r| u64::from(r.total - r.kept))
             .sum::<u64>();
-        let codes = prim::<UInt64Type>(&pm, "orcid")?;
-        mr.exact(
-            "shard",
-            codes.values().iter().map(|&x| shard(x)),
-            (0..pm.num_rows()).map(|_| s),
-        );
-        mr.exact(
-            "orcid",
-            codes.values().iter().map(|&x| Some(decode(x))),
-            texts_of(any_col(&m, "orcid")?)?,
-        );
-        mr.exact(
-            "table",
-            coded(any_col(&pm, "table")?, &TABLES)?,
-            texts_of(any_col(&m, "table")?)?,
-        );
-        mr.exact(
-            "section",
-            coded(any_col(&pm, "section")?, &SECTIONS)?,
-            texts_of(any_col(&m, "section")?)?,
-        );
-        for n in [
-            "put_code",
-            "host_index",
-            "form",
-            "country",
-            "city_norm",
-            "region_norm",
-            "text_org_id",
-            "disambiguated_id",
-            "disambiguation_source",
-            "own_status",
-            "window_start",
-            "window_end",
-            "undated",
-            "fold",
-            "holdout",
-            "calibration",
-            "n_candidates",
-            "oa_active_years",
-            "evidence",
-        ] {
-            same(&mut mr, n, &pm, &m)?;
-        }
-        mr.exact(
-            "own_rors",
-            list_texts(any_col(&pm, "own_rors")?, Some(&ror))?,
-            list_texts(any_col(&m, "own_rors")?, None)?,
-        );
-        mr.exact(
-            "top_ror",
-            ror_text(any_col(&pm, "top_ror")?, &ror)?,
-            texts_of(any_col(&m, "top_ror")?)?,
-        );
-        for n in [
-            "own_reliability",
-            "own_reliability_internal",
-            "own_trust",
-            "own_trust_internal",
-            "p_top",
-            "form_labelled",
-        ] {
-            approx(&mut mr, n, &pm, &m)?;
-        }
-        let (l, rl) = labels(&pm, &nk)?;
-        let dec = decode_dist(&pm, &pc, &l, &rl)?;
-        check_dist(&mut cr, &mut mr, &dec, &nk, &m, &c, &k)?;
-        let r = &c.rows;
-        same(&mut cr, "rank", &pc, r)?;
-        cr.exact(
-            "ror",
-            ror_text(any_col(&pc, "ror")?, &ror)?,
-            texts_of(any_col(r, "ror")?)?,
-        );
-        cr.exact(
-            "name_kind",
-            coded(any_col(&pc, "name_kind")?, &KINDS)?,
-            texts_of(any_col(r, "name_kind")?)?,
-        );
-        for n in ["own", "city_match", "country_match"] {
-            same(&mut cr, n, &pc, r)?;
-        }
-        for n in [
-            "form_share",
-            "form_city_share",
-            "oa_share",
-            "oa_related",
-            "text_cosine",
-        ] {
-            approx(&mut cr, n, &pc, r)?;
-        }
+        mr.fact("candidate_runs_follow_mentions", aligned && left.is_empty());
         log.line(&format!("verified org shard {s}"));
     }
-    mr.fact("package_fully_read", pm_reader.done());
-    cr.fact("package_fully_read", pc_reader.done());
+    mr.fact("package_fully_read", pkg.mentions.done()?);
+    cr.fact("package_fully_read", pkg.candidates.done()?);
     mr.source_bytes = bytes_of(&[src(o, "org_mentions")]);
     cr.source_bytes = bytes_of(&[src(o, "org_candidates")]);
     mr.package_bytes = bytes_of(&[file_path(&o.out, "org_mentions"), file_path(&o.out, "ror")]);
     cr.package_bytes = bytes_of(&[file_path(&o.out, "org_candidates")]);
     Ok(vec![mr, cr])
 }
+
+pub struct Package {
+    pub mentions: Reader,
+    pub candidates: Reader,
+}
+
+fn with_candidates(m: &RecordBatch) -> Result<usize> {
+    Ok(prim::<UInt8Type>(m, "n_candidates")?
+        .values()
+        .iter()
+        .filter(|&&x| x > 0)
+        .count())
+}
+
+fn verify_org_rows(
+    m: &RecordBatch,
+    cands: &mut CandRuns,
+    pkg: &mut Package,
+    ror: &[String],
+    s: usize,
+    mr: &mut Report,
+    cr: &mut Report,
+) -> Result<bool> {
+    let k = keys(m)?;
+    let c = cands.take(with_candidates(m)?)?;
+    let pm = pkg.mentions.take(m.num_rows())?;
+    let nk = nkept(&pm)?;
+    let total: usize = nk.iter().map(|&x| x as usize).sum();
+    let pc = pkg.candidates.take(total)?;
+    mr.source_rows += m.num_rows() as u64;
+    mr.package_rows += pm.num_rows() as u64;
+    cr.source_rows += c.runs.iter().map(|r| u64::from(r.total)).sum::<u64>();
+    cr.package_rows += pc.num_rows() as u64;
+    cr.dropped += c
+        .runs
+        .iter()
+        .map(|r| u64::from(r.total - r.kept))
+        .sum::<u64>();
+    let codes = prim::<UInt64Type>(&pm, "orcid")?;
+    mr.exact(
+        "shard",
+        codes.values().iter().map(|&x| shard(x)),
+        (0..pm.num_rows()).map(|_| s),
+    );
+    mr.exact(
+        "orcid",
+        codes.values().iter().map(|&x| Some(decode(x))),
+        texts_of(any_col(m, "orcid")?)?,
+    );
+    mr.exact(
+        "table",
+        coded(any_col(&pm, "table")?, &TABLES)?,
+        texts_of(any_col(m, "table")?)?,
+    );
+    mr.exact(
+        "section",
+        coded(any_col(&pm, "section")?, &SECTIONS)?,
+        texts_of(any_col(m, "section")?)?,
+    );
+    for n in [
+        "put_code",
+        "host_index",
+        "form",
+        "country",
+        "city_norm",
+        "region_norm",
+        "text_org_id",
+        "disambiguated_id",
+        "disambiguation_source",
+        "own_status",
+        "window_start",
+        "window_end",
+        "undated",
+        "fold",
+        "holdout",
+        "calibration",
+        "n_candidates",
+        "oa_active_years",
+        "evidence",
+    ] {
+        same(mr, n, &pm, m)?;
+    }
+    mr.exact(
+        "own_rors",
+        list_texts(any_col(&pm, "own_rors")?, Some(ror))?,
+        list_texts(any_col(m, "own_rors")?, None)?,
+    );
+    mr.exact(
+        "top_ror",
+        ror_text(any_col(&pm, "top_ror")?, ror)?,
+        texts_of(any_col(m, "top_ror")?)?,
+    );
+    for n in [
+        "own_reliability",
+        "own_reliability_internal",
+        "own_trust",
+        "own_trust_internal",
+        "p_top",
+        "form_labelled",
+    ] {
+        approx(mr, n, &pm, m)?;
+    }
+    let (l, rl) = labels(&pm, &nk)?;
+    let dec = decode_dist(&pm, &pc, &l, &rl)?;
+    let aligned = check_dist(cr, mr, &dec, &nk, m, &c, &k)?;
+    let r = &c.rows;
+    same(cr, "rank", &pc, r)?;
+    cr.exact(
+        "ror",
+        ror_text(any_col(&pc, "ror")?, ror)?,
+        texts_of(any_col(r, "ror")?)?,
+    );
+    cr.exact(
+        "name_kind",
+        coded(any_col(&pc, "name_kind")?, &KINDS)?,
+        texts_of(any_col(r, "name_kind")?)?,
+    );
+    for n in ["own", "city_match", "country_match"] {
+        same(cr, n, &pc, r)?;
+    }
+    for n in [
+        "form_share",
+        "form_city_share",
+        "oa_share",
+        "oa_related",
+        "text_cosine",
+    ] {
+        approx(cr, n, &pc, r)?;
+    }
+    Ok(aligned)
+}
+
+const CHUNK: usize = 1 << 17;
 
 pub fn verify_place(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let mut mr = Report::new("place_mentions");
@@ -1523,137 +1644,167 @@ pub fn verify_place(o: &Options, log: &Log) -> Result<Vec<Report>> {
             "has_place",
         ],
     )?;
-    let mut pm_reader = Reader::new(
-        vec![file_path(&o.out, "place_mentions")],
-        &names(&place_m_cols()),
-    )?;
-    let mut pc_reader = Reader::new(
-        vec![file_path(&o.out, "place_candidates")],
-        &names(&place_c_cols()),
-    )?;
+    let mut pkg = Package {
+        mentions: Reader::new(
+            vec![file_path(&o.out, "place_mentions")],
+            &names(&place_m_cols()),
+        )?,
+        candidates: Reader::new(
+            vec![file_path(&o.out, "place_candidates")],
+            &names(&place_c_cols()),
+        )?,
+    };
     covered(&mut mr, &[src(o, "place_mentions")], &PLACE_M)?;
     let mut cand_cols = KEY_COLS.to_vec();
     cand_cols.extend(PLACE_C);
     covered(&mut cr, &[src(o, "place_candidates")], &cand_cols)?;
     let org_counts = super::topic::package_counts(&file_path(&o.out, "org_mentions"))?;
     for (s, &org_n) in org_counts.iter().enumerate() {
-        let m = load_shard(&[src(o, "place_mentions")], &PLACE_M, s)?;
-        let k = keys(&m)?;
-        let c = load_cands(&src(o, "place_candidates"), &PLACE_C, s)?;
-        let org = org_reader.take(org_n)?;
-        let has = bools(&org, "has_place")?;
-        let idx: Vec<usize> = (0..org.num_rows()).filter(|&i| has.value(i)).collect();
-        let pm = pm_reader.take(idx.len())?;
-        let nk = nkept(&pm)?;
-        let total: usize = nk.iter().map(|&x| x as usize).sum();
-        let pc = pc_reader.take(total)?;
-        mr.source_rows += m.num_rows() as u64;
-        mr.package_rows += pm.num_rows() as u64;
-        cr.source_rows += c.runs.iter().map(|r| u64::from(r.total)).sum::<u64>();
-        cr.package_rows += pc.num_rows() as u64;
-        cr.dropped += c
-            .runs
+        let mut msrc = Rows::shard(&[src(o, "place_mentions")], &PLACE_M, s)?;
+        let mut cands = CandRuns::new(&src(o, "place_candidates"), &PLACE_C, s)?;
+        let mut aligned = true;
+        let mut left_org = org_n;
+        while left_org > 0 {
+            let n = CHUNK.min(left_org);
+            left_org -= n;
+            let org = org_reader.take(n)?;
+            aligned &= verify_place_rows(&org, &mut msrc, &mut cands, &mut pkg, &mut mr, &mut cr)?;
+        }
+        mr.source_rows += msrc.rest()?;
+        let left = cands.rest()?;
+        cr.source_rows += left.iter().map(|r| u64::from(r.total)).sum::<u64>();
+        cr.dropped += left
             .iter()
             .map(|r| u64::from(r.total - r.kept))
             .sum::<u64>();
-        let oc = prim::<UInt64Type>(&org, "orcid")?;
-        mr.exact(
-            "orcid",
-            idx.iter().map(|&i| Some(decode(oc.value(i)))),
-            texts_of(any_col(&m, "orcid")?)?,
-        );
-        let ot = coded(any_col(&org, "table")?, &TABLES)?;
-        mr.exact(
-            "table",
-            idx.iter().map(|&i| ot[i].clone()),
-            texts_of(any_col(&m, "table")?)?,
-        );
-        let os = coded(any_col(&org, "section")?, &SECTIONS)?;
-        mr.exact(
-            "section",
-            idx.iter().map(|&i| os[i].clone()),
-            texts_of(any_col(&m, "section")?)?,
-        );
-        let op = prim::<UInt64Type>(&org, "put_code")?;
-        mr.exact(
-            "put_code",
-            idx.iter().map(|&i| opt(op, i)),
-            prim::<UInt64Type>(&m, "put_code")?.iter(),
-        );
-        let oh = prim::<UInt16Type>(&org, "host_index")?;
-        mr.exact(
-            "host_index",
-            idx.iter().map(|&i| opt(oh, i)),
-            prim::<UInt16Type>(&m, "host_index")?.iter(),
-        );
-        for n in ["city_norm", "region_norm", "country"] {
-            let a = texts_of(any_col(&org, n)?)?;
-            mr.exact(
-                n,
-                idx.iter().map(|&i| a[i].clone()),
-                texts_of(any_col(&m, n)?)?,
-            );
-        }
-        for n in [
-            "disambiguation_source",
-            "eligible",
-            "fold",
-            "holdout",
-            "calibration",
-            "n_candidates",
-            "top_geonameid",
-            "evidence",
-        ] {
-            same(&mut mr, n, &pm, &m)?;
-        }
-        for n in [
-            "own_reliability",
-            "own_reliability_internal",
-            "own_trust",
-            "own_trust_internal",
-            "p_top",
-        ] {
-            approx(&mut mr, n, &pm, &m)?;
-        }
-        let (l, rl) = labels(&pm, &nk)?;
-        let dec = decode_dist(&pm, &pc, &l, &rl)?;
-        check_dist(&mut cr, &mut mr, &dec, &nk, &m, &c, &k)?;
-        let r = &c.rows;
-        for n in ["rank", "geonameid", "own", "name_flags", "named"] {
-            same(&mut cr, n, &pc, r)?;
-        }
-        let ag: Vec<Vec<Option<f32>>> = AGREEMENT
-            .iter()
-            .map(|n| opt32(any_col(&pc, n)?))
-            .collect::<Result<_>>()?;
-        let all = vec![true; pc.num_rows()];
-        let a1 = coalesce(&ag[1], &ag[0], &all);
-        let decs = [
-            ag[0].clone(),
-            a1.clone(),
-            coalesce(&ag[2], &ag[0], &all),
-            coalesce(&ag[3], &a1, &all),
-        ];
-        for (n, d) in AGREEMENT.iter().zip(decs) {
-            cr.rounded(
-                n,
-                d.into_iter().map(|x| x.map(f64::from)),
-                f64s(any_col(r, n)?)?,
-            );
-        }
-        for n in ["prior_share", "oa_share"] {
-            approx(&mut cr, n, &pc, r)?;
-        }
+        mr.fact("candidate_runs_follow_mentions", aligned && left.is_empty());
         log.line(&format!("verified place shard {s}"));
     }
-    mr.fact("org_package_fully_read", org_reader.done());
-    mr.fact("package_fully_read", pm_reader.done());
-    cr.fact("package_fully_read", pc_reader.done());
+    mr.fact("org_package_fully_read", org_reader.done()?);
+    mr.fact("package_fully_read", pkg.mentions.done()?);
+    cr.fact("package_fully_read", pkg.candidates.done()?);
     mr.source_bytes = bytes_of(&[src(o, "place_mentions")]);
     cr.source_bytes = bytes_of(&[src(o, "place_candidates")]);
     mr.package_bytes = bytes_of(&[file_path(&o.out, "place_mentions")]);
     cr.package_bytes = bytes_of(&[file_path(&o.out, "place_candidates")]);
     Ok(vec![mr, cr])
+}
+
+fn verify_place_rows(
+    org: &RecordBatch,
+    msrc: &mut Rows,
+    cands: &mut CandRuns,
+    pkg: &mut Package,
+    mr: &mut Report,
+    cr: &mut Report,
+) -> Result<bool> {
+    let has = bools(org, "has_place")?;
+    let idx: Vec<usize> = (0..org.num_rows()).filter(|&i| has.value(i)).collect();
+    let m = msrc.take_some(idx.len())?;
+    let k = keys(&m)?;
+    let c = cands.take(with_candidates(&m)?)?;
+    let pm = pkg.mentions.take(idx.len())?;
+    let nk = nkept(&pm)?;
+    let total: usize = nk.iter().map(|&x| x as usize).sum();
+    let pc = pkg.candidates.take(total)?;
+    mr.source_rows += m.num_rows() as u64;
+    mr.package_rows += pm.num_rows() as u64;
+    cr.source_rows += c.runs.iter().map(|r| u64::from(r.total)).sum::<u64>();
+    cr.package_rows += pc.num_rows() as u64;
+    cr.dropped += c
+        .runs
+        .iter()
+        .map(|r| u64::from(r.total - r.kept))
+        .sum::<u64>();
+    let oc = prim::<UInt64Type>(org, "orcid")?;
+    mr.exact(
+        "orcid",
+        idx.iter().map(|&i| Some(decode(oc.value(i)))),
+        texts_of(any_col(&m, "orcid")?)?,
+    );
+    let ot = coded(any_col(org, "table")?, &TABLES)?;
+    mr.exact(
+        "table",
+        idx.iter().map(|&i| ot[i].clone()),
+        texts_of(any_col(&m, "table")?)?,
+    );
+    let os = coded(any_col(org, "section")?, &SECTIONS)?;
+    mr.exact(
+        "section",
+        idx.iter().map(|&i| os[i].clone()),
+        texts_of(any_col(&m, "section")?)?,
+    );
+    let op = prim::<UInt64Type>(org, "put_code")?;
+    mr.exact(
+        "put_code",
+        idx.iter().map(|&i| opt(op, i)),
+        prim::<UInt64Type>(&m, "put_code")?.iter(),
+    );
+    let oh = prim::<UInt16Type>(org, "host_index")?;
+    mr.exact(
+        "host_index",
+        idx.iter().map(|&i| opt(oh, i)),
+        prim::<UInt16Type>(&m, "host_index")?.iter(),
+    );
+    for n in ["city_norm", "region_norm", "country"] {
+        let a = texts_of(any_col(org, n)?)?;
+        mr.exact(
+            n,
+            idx.iter().map(|&i| a[i].clone()),
+            texts_of(any_col(&m, n)?)?,
+        );
+    }
+    for n in [
+        "disambiguation_source",
+        "eligible",
+        "fold",
+        "holdout",
+        "calibration",
+        "n_candidates",
+        "top_geonameid",
+        "evidence",
+    ] {
+        same(mr, n, &pm, &m)?;
+    }
+    for n in [
+        "own_reliability",
+        "own_reliability_internal",
+        "own_trust",
+        "own_trust_internal",
+        "p_top",
+    ] {
+        approx(mr, n, &pm, &m)?;
+    }
+    let (l, rl) = labels(&pm, &nk)?;
+    let dec = decode_dist(&pm, &pc, &l, &rl)?;
+    let aligned = check_dist(cr, mr, &dec, &nk, &m, &c, &k)?;
+    let r = &c.rows;
+    for n in ["rank", "geonameid", "own", "name_flags", "named"] {
+        same(cr, n, &pc, r)?;
+    }
+    let ag: Vec<Vec<Option<f32>>> = AGREEMENT
+        .iter()
+        .map(|n| opt32(any_col(&pc, n)?))
+        .collect::<Result<_>>()?;
+    let all = vec![true; pc.num_rows()];
+    let a1 = coalesce(&ag[1], &ag[0], &all);
+    let decs = [
+        ag[0].clone(),
+        a1.clone(),
+        coalesce(&ag[2], &ag[0], &all),
+        coalesce(&ag[3], &a1, &all),
+    ];
+    for (n, d) in AGREEMENT.iter().zip(decs) {
+        cr.rounded(
+            n,
+            d.into_iter().map(|x| x.map(f64::from)),
+            f64s(any_col(r, n)?)?,
+        );
+    }
+    for n in ["prior_share", "oa_share"] {
+        approx(cr, n, &pc, r)?;
+    }
+    Ok(aligned)
 }
 
 pub fn org_affiliations(o: &Options, s: usize) -> Result<Vec<(u64, u64, u8)>> {

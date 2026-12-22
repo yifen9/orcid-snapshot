@@ -469,6 +469,47 @@ impl Table {
     pub fn code(&self, column: &str) -> Spec {
         spec(column, self.codes.get(column).map_or("P19", String::as_str))
     }
+
+    pub fn member_view(&self, groups: bool) -> Table {
+        let trs = self
+            .trs
+            .iter()
+            .filter(|tr| match tr {
+                Tr::Orcid => true,
+                Tr::Ts(c, _) => c == "created" || c == "last_modified",
+                Tr::Keep(c) => {
+                    c == "section"
+                        || (groups
+                            && matches!(c.as_str(), "group" | "subgroup" | "review_group_id"))
+                }
+                Tr::IdsId | Tr::Ids => groups,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        Table {
+            name: self.name,
+            trs,
+            dropped: Vec::new(),
+            codes: HashMap::new(),
+        }
+    }
+
+    pub fn reads(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tr in &self.trs {
+            match tr {
+                Tr::Orcid => out.push(s("oid")),
+                Tr::Keep(c) => out.push(c.clone()),
+                Tr::Ts(c, None) => out.extend([c.clone(), format!("{c}_x")]),
+                Tr::Ts(c, Some(_)) => out.extend([format!("{c}_d"), format!("{c}_x")]),
+                Tr::IdsId => out.push(s("ids_id")),
+                Tr::Ids => out.push(s("external_ids")),
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 pub fn dictionary_specs() -> Vec<(&'static str, Vec<Spec>)> {

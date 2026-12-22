@@ -135,39 +135,41 @@ fn works_ready(o: &Options, log: &Log, kinds: &[String]) -> Result<Vec<u64>> {
     Ok(attrs.into_iter().map(|a| a.0).collect())
 }
 
+fn pw_rows(b: &RecordBatch, s: usize, list: &[&str]) -> Result<Vec<Pw>> {
+    let c = codes(b)?;
+    let w = prim::<UInt64Type>(b, "work_id")?;
+    let y = prim::<UInt16Type>(b, "year")?;
+    let t = str_col(b, "work_type")?;
+    let n = prim::<UInt16Type>(b, "n_authors")?;
+    let r = prim::<UInt16Type>(b, "rank")?;
+    let p = prim::<UInt8Type>(b, "position")?;
+    let oa = bools(b, "openalex")?;
+    let od = bools(b, "orcid_doi")?;
+    (0..b.num_rows())
+        .filter(|&i| shard(c[i]) == s)
+        .map(|i| {
+            Ok(Pw {
+                code: c[i],
+                year: y.value(i),
+                work: w.value(i),
+                kind: index(list, t.value(i))?,
+                n: n.value(i),
+                rank: opt(r, i),
+                position: opt(p, i),
+                openalex: oa.value(i),
+                orcid_doi: od.value(i),
+            })
+        })
+        .collect()
+}
+
 fn load_pwu(o: &Options, s: usize, kinds: &[String]) -> Result<Vec<Pw>> {
     let list: Vec<&str> = kinds.iter().map(|x| x.as_str()).collect();
     let mut out = Vec::new();
     scan(
         &files(o, "person_works_union")?,
         &PWU,
-        |b| {
-            let c = codes(&b)?;
-            let w = prim::<UInt64Type>(&b, "work_id")?;
-            let y = prim::<UInt16Type>(&b, "year")?;
-            let t = str_col(&b, "work_type")?;
-            let n = prim::<UInt16Type>(&b, "n_authors")?;
-            let r = prim::<UInt16Type>(&b, "rank")?;
-            let p = prim::<UInt8Type>(&b, "position")?;
-            let oa = bools(&b, "openalex")?;
-            let od = bools(&b, "orcid_doi")?;
-            (0..b.num_rows())
-                .filter(|&i| shard(c[i]) == s)
-                .map(|i| {
-                    Ok(Pw {
-                        code: c[i],
-                        year: y.value(i),
-                        work: w.value(i),
-                        kind: index(&list, t.value(i))?,
-                        n: n.value(i),
-                        rank: opt(r, i),
-                        position: opt(p, i),
-                        openalex: oa.value(i),
-                        orcid_doi: od.value(i),
-                    })
-                })
-                .collect::<Result<Vec<Pw>>>()
-        },
+        |b| pw_rows(&b, s, &list),
         |v| {
             out.extend(v);
             Ok(())
@@ -217,6 +219,36 @@ pub struct Topics {
     pub weight: Vec<f64>,
 }
 
+type Run = ((u64, u16), usize);
+
+fn topic_rows(b: &RecordBatch, s: usize) -> Result<(Vec<Run>, Vec<u16>, Vec<f64>)> {
+    let c = codes(b)?;
+    let y = prim::<UInt16Type>(b, "year")?;
+    let tp = prim::<UInt16Type>(b, "topic_id")?;
+    let w = prim::<Float64Type>(b, "weight")?;
+    let mut runs: Vec<Run> = Vec::new();
+    let (mut a, mut x) = (Vec::new(), Vec::new());
+    for i in (0..b.num_rows()).filter(|&i| shard(c[i]) == s) {
+        let k = (c[i], y.value(i));
+        match runs.last_mut() {
+            Some(r) if r.0 == k => r.1 += 1,
+            _ => runs.push((k, 1)),
+        }
+        a.push(tp.value(i));
+        x.push(w.value(i));
+    }
+    Ok((runs, a, x))
+}
+
+fn merge_runs(all: &mut Vec<Run>, runs: Vec<Run>) {
+    for r in runs {
+        match all.last_mut() {
+            Some(l) if l.0 == r.0 => l.1 += r.1,
+            _ => all.push(r),
+        }
+    }
+}
+
 fn load_topics(o: &Options, s: usize) -> Result<Topics> {
     let mut t = Topics {
         runs: Vec::new(),
@@ -226,31 +258,9 @@ fn load_topics(o: &Options, s: usize) -> Result<Topics> {
     scan(
         &files(o, "person_year_topics")?,
         &["orcid", "year", "topic_id", "weight"],
-        |b| {
-            let c = codes(&b)?;
-            let y = prim::<UInt16Type>(&b, "year")?;
-            let tp = prim::<UInt16Type>(&b, "topic_id")?;
-            let w = prim::<Float64Type>(&b, "weight")?;
-            let mut runs: Vec<((u64, u16), usize)> = Vec::new();
-            let (mut a, mut x) = (Vec::new(), Vec::new());
-            for i in (0..b.num_rows()).filter(|&i| shard(c[i]) == s) {
-                let k = (c[i], y.value(i));
-                match runs.last_mut() {
-                    Some(r) if r.0 == k => r.1 += 1,
-                    _ => runs.push((k, 1)),
-                }
-                a.push(tp.value(i));
-                x.push(w.value(i));
-            }
-            Ok((runs, a, x))
-        },
+        |b| topic_rows(&b, s),
         |(runs, a, x)| {
-            for r in runs {
-                match t.runs.last_mut() {
-                    Some(l) if l.0 == r.0 => l.1 += r.1,
-                    _ => t.runs.push(r),
-                }
-            }
+            merge_runs(&mut t.runs, runs);
             t.topic.extend(a);
             t.weight.extend(x);
             Ok(())
@@ -593,19 +603,204 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
     ]))
 }
 
+struct Works<'a> {
+    id: &'a [u64],
+    kind: &'a [u8],
+    n: &'a [u16],
+}
+
+fn check_pw(
+    pr: &mut Report,
+    pb: &RecordBatch,
+    rows: &[Pw],
+    s: usize,
+    w: &Works,
+    keys: &mut Vec<(u64, u16)>,
+    persons: &mut Vec<u64>,
+) -> Result<()> {
+    let c = prim::<UInt64Type>(pb, "orcid")?;
+    let yy = prim::<UInt16Type>(pb, "year")?;
+    let wi = prim::<UInt32Type>(pb, "work")?;
+    let rk = prim::<UInt16Type>(pb, "rank")?;
+    let ps = prim::<UInt8Type>(pb, "position")?;
+    let oa = bools(pb, "openalex")?;
+    let od = bools(pb, "orcid_doi")?;
+    let dec: Vec<Pw> = (0..pb.num_rows())
+        .map(|i| {
+            let k = wi.value(i) as usize;
+            Pw {
+                code: c.value(i),
+                year: yy.value(i),
+                work: w.id.get(k).copied().unwrap_or(NONE),
+                kind: w.kind.get(k).copied().unwrap_or(u8::MAX),
+                n: w.n.get(k).copied().unwrap_or(0),
+                rank: opt(rk, i),
+                position: opt(ps, i),
+                openalex: oa.value(i),
+                orcid_doi: od.value(i),
+            }
+        })
+        .collect();
+    pr.source_rows += rows.len() as u64;
+    pr.package_rows += dec.len() as u64;
+    pr.exact(
+        "orcid",
+        dec.iter().map(|r| decode(r.code)),
+        rows.iter().map(|r| decode(r.code)),
+    );
+    pr.exact(
+        "shard",
+        dec.iter().map(|r| shard(r.code)),
+        dec.iter().map(|_| s),
+    );
+    pr.exact(
+        "year",
+        dec.iter().map(|r| r.year),
+        rows.iter().map(|r| r.year),
+    );
+    pr.exact(
+        "work_id",
+        dec.iter().map(|r| r.work),
+        rows.iter().map(|r| r.work),
+    );
+    pr.exact(
+        "work_type",
+        dec.iter().map(|r| r.kind),
+        rows.iter().map(|r| r.kind),
+    );
+    pr.exact(
+        "n_authors",
+        dec.iter().map(|r| r.n),
+        rows.iter().map(|r| r.n),
+    );
+    pr.exact(
+        "rank",
+        dec.iter().map(|r| r.rank),
+        rows.iter().map(|r| r.rank),
+    );
+    pr.exact(
+        "position",
+        dec.iter().map(|r| r.position),
+        rows.iter().map(|r| r.position),
+    );
+    pr.exact(
+        "openalex",
+        dec.iter().map(|r| r.openalex),
+        rows.iter().map(|r| r.openalex),
+    );
+    pr.exact(
+        "orcid_doi",
+        dec.iter().map(|r| r.orcid_doi),
+        rows.iter().map(|r| r.orcid_doi),
+    );
+    for r in &dec {
+        if keys.last() != Some(&(r.code, r.year)) {
+            keys.push((r.code, r.year));
+        }
+        if persons.last() != Some(&r.code) {
+            persons.push(r.code);
+        }
+    }
+    Ok(())
+}
+
+pub struct Sums<'a> {
+    nt: &'a [u16],
+    next: usize,
+    need: usize,
+    acc: f64,
+    out: Acc,
+}
+
+impl<'a> Sums<'a> {
+    pub fn new(nt: &'a [u16]) -> Self {
+        Self {
+            nt,
+            next: 0,
+            need: 0,
+            acc: 0.0,
+            out: Acc::default(),
+        }
+    }
+
+    pub fn feed(&mut self, x: f64) {
+        if self.need == 0 {
+            while self.next < self.nt.len() && self.nt[self.next] == 0 {
+                self.next += 1;
+            }
+            let Some(&n) = self.nt.get(self.next) else {
+                return;
+            };
+            self.need = usize::from(n);
+            self.next += 1;
+            self.acc = 0.0;
+        }
+        self.acc += x;
+        self.need -= 1;
+        if self.need == 0 {
+            self.out.dev(self.acc - 1.0, SUM);
+        }
+    }
+
+    pub fn finish(mut self) -> Acc {
+        if self.need > 0 {
+            self.out.dev(self.acc - 1.0, SUM);
+        }
+        for &n in &self.nt[self.next..] {
+            if n > 0 {
+                self.out.dev(-1.0, SUM);
+            }
+        }
+        self.out
+    }
+}
+
+fn check_topics(
+    tr: &mut Report,
+    sums: &mut Sums,
+    tb: &RecordBatch,
+    topic: &[u16],
+    weight: &[f64],
+) -> Result<()> {
+    tr.package_rows += tb.num_rows() as u64;
+    tr.exact(
+        "topic_id",
+        prim::<UInt16Type>(tb, "topic_id")?.values().iter().copied(),
+        topic.iter().copied(),
+    );
+    let dw = prim::<Float32Type>(tb, "weight")?.values();
+    for &x in dw.iter() {
+        sums.feed(f64::from(x));
+    }
+    tr.rounded(
+        "weight",
+        dw.iter().map(|&x| Some(f64::from(x))),
+        weight.iter().map(|&v| Some(v)),
+    );
+    Ok(())
+}
+
 pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let kinds = kinds_of(o)?;
     let list: Vec<&str> = kinds.iter().map(|x| x.as_str()).collect();
-    let wb = load_all(
-        &[file_path(&o.out, "union_works")],
+    let (mut wid, mut wn, mut wk) = (Vec::new(), Vec::new(), Vec::new());
+    let mut works = Reader::new(
+        vec![file_path(&o.out, "union_works")],
         &["work_id", "work_type", "n_authors"],
     )?;
-    let wid = prim::<UInt64Type>(&wb, "work_id")?.values().to_vec();
-    let wty = str_col(&wb, "work_type")?;
-    let wn = prim::<UInt16Type>(&wb, "n_authors")?.values().to_vec();
-    let wk: Vec<u8> = (0..wb.num_rows())
-        .map(|i| index(&list, wty.value(i)))
-        .collect::<Result<_>>()?;
+    while let Some(b) = works.next_batch()? {
+        wid.extend_from_slice(prim::<UInt64Type>(&b, "work_id")?.values());
+        wn.extend_from_slice(prim::<UInt16Type>(&b, "n_authors")?.values());
+        let t = str_col(&b, "work_type")?;
+        for i in 0..b.num_rows() {
+            wk.push(index(&list, t.value(i))?);
+        }
+    }
+    let lookup = Works {
+        id: &wid,
+        kind: &wk,
+        n: &wn,
+    };
     let mut pr = Report::new("person_works_union");
     let mut yr = Report::new("person_years");
     let mut tr = Report::new("person_year_topics");
@@ -651,84 +846,22 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
         &["first_year", "censored"],
     )?;
     for (s, &n) in counts.iter().enumerate() {
-        let rows = load_pwu(o, s, &kinds)?;
-        let pb = pwu.take(n)?;
-        let c = prim::<UInt64Type>(&pb, "orcid")?;
-        let yy = prim::<UInt16Type>(&pb, "year")?;
-        let w = prim::<UInt32Type>(&pb, "work")?;
-        let rk = prim::<UInt16Type>(&pb, "rank")?;
-        let ps = prim::<UInt8Type>(&pb, "position")?;
-        let oa = bools(&pb, "openalex")?;
-        let od = bools(&pb, "orcid_doi")?;
-        let dec: Vec<Pw> = (0..pb.num_rows())
-            .map(|i| {
-                let k = w.value(i) as usize;
-                Pw {
-                    code: c.value(i),
-                    year: yy.value(i),
-                    work: wid.get(k).copied().unwrap_or(NONE),
-                    kind: wk.get(k).copied().unwrap_or(u8::MAX),
-                    n: wn.get(k).copied().unwrap_or(0),
-                    rank: opt(rk, i),
-                    position: opt(ps, i),
-                    openalex: oa.value(i),
-                    orcid_doi: od.value(i),
-                }
-            })
-            .collect();
-        pr.source_rows += rows.len() as u64;
-        pr.package_rows += dec.len() as u64;
-        pr.exact(
-            "orcid",
-            dec.iter().map(|r| decode(r.code)),
-            rows.iter().map(|r| decode(r.code)),
-        );
-        pr.exact(
-            "shard",
-            dec.iter().map(|r| shard(r.code)),
-            dec.iter().map(|_| s),
-        );
-        pr.exact(
-            "year",
-            dec.iter().map(|r| r.year),
-            rows.iter().map(|r| r.year),
-        );
-        pr.exact(
-            "work_id",
-            dec.iter().map(|r| r.work),
-            rows.iter().map(|r| r.work),
-        );
-        pr.exact(
-            "work_type",
-            dec.iter().map(|r| r.kind),
-            rows.iter().map(|r| r.kind),
-        );
-        pr.exact(
-            "n_authors",
-            dec.iter().map(|r| r.n),
-            rows.iter().map(|r| r.n),
-        );
-        pr.exact(
-            "rank",
-            dec.iter().map(|r| r.rank),
-            rows.iter().map(|r| r.rank),
-        );
-        pr.exact(
-            "position",
-            dec.iter().map(|r| r.position),
-            rows.iter().map(|r| r.position),
-        );
-        pr.exact(
-            "openalex",
-            dec.iter().map(|r| r.openalex),
-            rows.iter().map(|r| r.openalex),
-        );
-        pr.exact(
-            "orcid_doi",
-            dec.iter().map(|r| r.orcid_doi),
-            rows.iter().map(|r| r.orcid_doi),
-        );
-        let keys = distinct_years(&dec);
+        let mut source = Pull::new(&files(o, "person_works_union")?, &PWU, |b| {
+            pw_rows(&b, s, &list)
+        })?;
+        let mut left = n;
+        let mut keys: Vec<(u64, u16)> = Vec::new();
+        let mut persons: Vec<u64> = Vec::new();
+        while let Some(rows) = source.next()? {
+            let k = rows.len().min(left);
+            left -= k;
+            let pb = pwu.take(k)?;
+            check_pw(&mut pr, &pb, &rows, s, &lookup, &mut keys, &mut persons)?;
+        }
+        if left > 0 {
+            let pb = pwu.take(left)?;
+            check_pw(&mut pr, &pb, &[], s, &lookup, &mut keys, &mut persons)?;
+        }
         let y = load_years(o, s)?;
         let yb = years.take(keys.len())?;
         yr.source_rows += y.keys.len() as u64;
@@ -751,51 +884,37 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
             f32s_of(any_col(&yb, "topic_share_sum")?)?,
             y.topic_share.iter().map(|&v| Some(v)),
         );
-        let t = load_topics(o, s)?;
         let nt: Vec<u16> = prim::<UInt16Type>(&yb, "n_topics")?.values().to_vec();
-        let src_nt = topic_counts(&y.keys, &t.runs).unwrap_or_default();
-        yr.exact("n_topics", nt.iter().copied(), src_nt.iter().copied());
-        let tb = load_all(
-            &[shard_path(&o.out, "person_year_topics", s)],
+        let mut topics = Pull::new(
+            &files(o, "person_year_topics")?,
+            &["orcid", "year", "topic_id", "weight"],
+            |b| topic_rows(&b, s),
+        )?;
+        let mut tb = Reader::new(
+            vec![shard_path(&o.out, "person_year_topics", s)],
             &["topic_id", "weight"],
         )?;
-        tr.source_rows += t.topic.len() as u64;
-        tr.package_rows += tb.num_rows() as u64;
-        let dr: Vec<((u64, u16), usize)> = keys
+        let mut runs: Vec<Run> = Vec::new();
+        let mut sums = Sums::new(&nt);
+        while let Some((r, a, x)) = topics.next()? {
+            merge_runs(&mut runs, r);
+            let b = tb.take_some(a.len())?;
+            tr.source_rows += a.len() as u64;
+            check_topics(&mut tr, &mut sums, &b, &a, &x)?;
+        }
+        while let Some(b) = tb.next_batch()? {
+            check_topics(&mut tr, &mut sums, &b, &[], &[])?;
+        }
+        let src_nt = topic_counts(&y.keys, &runs).unwrap_or_default();
+        yr.exact("n_topics", nt.iter().copied(), src_nt.iter().copied());
+        let dr: Vec<Run> = keys
             .iter()
             .zip(&nt)
             .filter(|x| *x.1 > 0)
             .map(|(k, &n)| (*k, n as usize))
             .collect();
-        tr.exact("orcid_year_runs", dr, t.runs.iter().copied());
-        tr.exact(
-            "topic_id",
-            prim::<UInt16Type>(&tb, "topic_id")?
-                .values()
-                .iter()
-                .copied(),
-            t.topic.iter().copied(),
-        );
-        let dw = prim::<Float32Type>(&tb, "weight")?.values();
-        let mut q = 0usize;
-        let mut sums = Acc::default();
-        for &n in &nt {
-            let e = (q + n as usize).min(dw.len());
-            if n > 0 {
-                sums.dev(
-                    dw[q.min(e)..e].iter().map(|&x| f64::from(x)).sum::<f64>() - 1.0,
-                    SUM,
-                );
-            }
-            q += n as usize;
-        }
-        tr.put("sum_weight", SUMS, sums);
-        tr.rounded(
-            "weight",
-            dw.iter().map(|&x| Some(f64::from(x))),
-            t.weight.iter().map(|&v| Some(v)),
-        );
-        let persons = distinct_persons(&dec);
+        tr.exact("orcid_year_runs", dr, runs.iter().copied());
+        tr.put("sum_weight", SUMS, sums.finish());
         let (fcodes, fy, fz) = load_first(o, s)?;
         let fb = first.take(persons.len())?;
         fr.source_rows += fcodes.len() as u64;
@@ -817,9 +936,9 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
         );
         log.line(&format!("verified union shard {s}"));
     }
-    pr.fact("package_fully_read", pwu.done());
-    yr.fact("package_fully_read", years.done());
-    fr.fact("package_fully_read", first.done());
+    pr.fact("package_fully_read", pwu.done()?);
+    yr.fact("package_fully_read", years.done()?);
+    fr.fact("package_fully_read", first.done()?);
     let mut wr = Report::new("work_topics");
     let src_wt = load_work_topics(o)?;
     let b = load_all(

@@ -753,25 +753,15 @@ pub fn package_counts(path: &Path) -> Result<Vec<usize>> {
     let mut counts = vec![0usize; SHARDS];
     let mut last = 0usize;
     let mut ordered = true;
-    scan(
-        &[path.to_path_buf()],
-        &["orcid"],
-        |b| {
-            Ok(prim::<UInt64Type>(&b, "orcid")?
-                .values()
-                .iter()
-                .map(|&c| shard(c))
-                .collect::<Vec<usize>>())
-        },
-        |v| {
-            for s in v {
-                ordered &= s >= last;
-                last = s;
-                counts[s] += 1;
-            }
-            Ok(())
-        },
-    )?;
+    let mut reader = Reader::new(vec![path.to_path_buf()], &["orcid"])?;
+    while let Some(b) = reader.next_batch()? {
+        for &c in prim::<UInt64Type>(&b, "orcid")?.values() {
+            let s = shard(c);
+            ordered &= s >= last;
+            last = s;
+            counts[s] += 1;
+        }
+    }
     if !ordered {
         bail!("{} is not in shard order", path.display());
     }
@@ -1100,8 +1090,8 @@ pub fn verify_role(o: &Options, log: &Log) -> Result<Vec<Report>> {
         cr.put("sum_p_internal", SUMS, asum);
         log.line(&format!("verified role shard {s}"));
     }
-    mr.fact("package_fully_read", pm_reader.done());
-    cr.fact("package_fully_read", pc_reader.done());
+    mr.fact("package_fully_read", pm_reader.done()?);
+    cr.fact("package_fully_read", pc_reader.done()?);
     mr.source_bytes = bytes_of(&files);
     cr.source_bytes = bytes_of(&parts(&o.align.join("role_bins"))?);
     mr.package_bytes = bytes_of(&[file_path(&o.out, "role_mentions")]);

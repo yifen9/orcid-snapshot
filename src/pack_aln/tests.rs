@@ -1,10 +1,10 @@
 use super::forms::Parser;
 use super::org::{
-    Cands, cand_runs, coalesce, coded, codes_of, distribute, keys, list_texts, null_equal,
-    ror_codes, ror_ids, ror_lists, ror_text, subset, texts_of,
+    CandRuns, Cands, P, cand_runs, coalesce, coded, codes_of, distribute, keys, list_texts,
+    load_cands, null_equal, ror_codes, ror_ids, ror_lists, ror_text, subset, texts_of,
 };
 use super::topic::{Trow, Vectors, permutation, segment};
-use super::union::{Pw, distinct_persons, distinct_years, topic_counts, work_attrs};
+use super::union::{Pw, Sums, distinct_persons, distinct_years, topic_counts, work_attrs};
 use super::*;
 use crate::evidence::decode;
 use crate::mention::mix;
@@ -215,6 +215,121 @@ fn dropped_candidates_are_exactly_those_below_the_threshold_and_their_mass_enter
 }
 
 #[test]
+fn candidate_runs_taken_in_pieces_equal_the_runs_read_whole() {
+    let ids = [
+        "0000-0002-1825-0097",
+        "0000-0001-5109-3700",
+        "0000-0002-1694-233X",
+        "0000-0000-0000-0000",
+    ];
+    let tiny = DROP / 4.0;
+    let mut rows = Vec::new();
+    for (k, put, n) in [
+        (0, 1, 3),
+        (1, 1, 2),
+        (0, 1, 1),
+        (2, 2, 2),
+        (0, 3, 4),
+        (3, 1, 1),
+        (1, 4, 5),
+        (0, 3, 1),
+        (2, 5, 3),
+    ] {
+        for j in 0..n {
+            let p = if (k + put as usize + j).is_multiple_of(3) {
+                tiny
+            } else {
+                0.25
+            };
+            rows.push((ids[k], put, [Some(p), Some(p), None, None]));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join("c.parquet");
+    let b = cand_batch(&rows);
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .build();
+    let mut w = ArrowWriter::try_new(
+        File::create(&path).unwrap_or_else(|e| panic!("{e}")),
+        b.schema(),
+        Some(props),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    w.write(&b).unwrap_or_else(|e| panic!("{e}"));
+    w.close().unwrap_or_else(|e| panic!("{e}"));
+    let flat = |r: &super::org::Run| (r.key, r.total, r.kept, r.dropped.map(f64::to_bits));
+    for s in 0..SHARDS {
+        if !ids.iter().any(|o| shard(code(o).unwrap_or(0)) == s) {
+            continue;
+        }
+        let whole = load_cands(&path, &P, s).unwrap_or_else(|e| panic!("{e}"));
+        for step in [1, 2, 3] {
+            let mut stream = CandRuns::new(&path, &P, s).unwrap_or_else(|e| panic!("{e}"));
+            let mut runs = Vec::new();
+            let mut parts = Vec::new();
+            loop {
+                let c = stream.take(step).unwrap_or_else(|e| panic!("{e}"));
+                if c.runs.is_empty() {
+                    break;
+                }
+                runs.extend(c.runs.iter().map(flat));
+                parts.push(c.rows);
+            }
+            assert!(stream.rest().unwrap_or_default().is_empty());
+            assert_eq!(
+                runs,
+                whole.runs.iter().map(flat).collect::<Vec<_>>(),
+                "{s} {step}"
+            );
+            let got =
+                concat_batches(&whole.rows.schema(), &parts).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(got, whole.rows, "{s} {step}");
+        }
+        let mut stream = CandRuns::new(&path, &P, s).unwrap_or_else(|e| panic!("{e}"));
+        let first = stream.take(1).unwrap_or_else(|e| panic!("{e}"));
+        let left = stream.rest().unwrap_or_default();
+        assert_eq!(first.runs.len() + left.len(), whole.runs.len());
+    }
+}
+
+#[test]
+fn topic_weight_sums_fed_in_pieces_equal_the_sums_over_the_whole_column() {
+    let nt = [2u16, 0, 3, 1, 0, 2];
+    let whole = |dw: &[f32]| -> Acc {
+        let mut acc = Acc::default();
+        let mut q = 0usize;
+        for &n in &nt {
+            let e = (q + n as usize).min(dw.len());
+            if n > 0 {
+                acc.dev(
+                    dw[q.min(e)..e].iter().map(|&x| f64::from(x)).sum::<f64>() - 1.0,
+                    SUM,
+                );
+            }
+            q += n as usize;
+        }
+        acc
+    };
+    let full = [0.5f32, 0.5, 0.25, 0.25, 0.5, 1.0, 0.75, 0.25];
+    for dw in [
+        &full[..],
+        &full[..5],
+        &full[..0],
+        &[0.5f32, 0.5, 0.2, 0.25, 0.5, 1.0, 0.75, 0.25, 0.5][..],
+    ] {
+        let want = whole(dw);
+        let mut sums = Sums::new(&nt);
+        for x in dw {
+            sums.feed(f64::from(*x));
+        }
+        let got = sums.finish();
+        assert_eq!((got.values, got.failures), (want.values, want.failures));
+        assert_eq!(got.max.to_bits(), want.max.to_bits());
+    }
+}
+
+#[test]
 fn null_when_equal_columns_decode_back_by_coalesce() {
     let base = vec![Some(0.5f32), Some(0.25), Some(0.125), None];
     let masked = vec![Some(0.5f32), Some(0.375), None, None];
@@ -415,7 +530,8 @@ fn a_sink_writes_every_encoding_across_row_groups_and_reads_back_equal() {
     let mut r = Reader::new(vec![path], &["a"]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(r.take(5).map(|b| b.num_rows()).unwrap_or(0), 5);
     assert_eq!(r.take(7).map(|b| b.num_rows()).unwrap_or(0), 7);
-    assert!(r.done());
+    assert!(r.done().unwrap_or(false));
+    assert!(r.take(1).is_err());
 }
 
 #[test]
@@ -623,7 +739,7 @@ fn a_rerun_skips_finished_shards_and_assembles_one_file_with_shard_aligned_row_g
         let b = r.take(rows(s).len()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(b.column(0).as_ref(), u32a(rows(s)).as_ref());
     }
-    assert!(r.done());
+    assert!(r.done().unwrap_or(false));
     let split_files = assemble(&o, &log, &split, &notes).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(split_files.iter().map(|x| x.rows).collect::<Vec<_>>(), want);
     let modified = std::fs::metadata(file_path(&o.out, "single"))

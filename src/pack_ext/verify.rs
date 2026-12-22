@@ -4,7 +4,7 @@ use super::transform::{
     Cols, DecodeCtx, GElem, GroupSide, PersonSide, Side, add_maxima, add_members, decode,
     private_expected, read_enc_elems, read_raw_elems,
 };
-use super::write::{parquet_batches, read_parquet, rows_of};
+use super::write::{parquet_batches, parquet_columns, read_parquet, rows_of};
 use super::{
     COPIED, DICTIONARIES, Options, SOURCES, VERIFY_BUCKETS, blocks, clear, copied, cuts_of,
     load_templates, oids_of, read_block, route, sorted_spill, spill_set, with_keys,
@@ -25,10 +25,15 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const PARTS: usize = 1 << 6;
 const BUFFER: usize = 1 << 20;
+#[cfg(not(test))]
+const CHUNK: usize = 1 << 16;
+#[cfg(test)]
+const CHUNK: usize = 1;
 const SHOWN: usize = 1 << 3;
 const PRIVATE: [&str; 8] = [
     "given_names",
@@ -44,6 +49,55 @@ const DROPPED_TABLES: [&str; 3] = ["person_emails", "person_other_names", "perso
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow::anyhow!("lock poisoned"))
+}
+
+fn each<J: Sync, R: Send>(
+    jobs: &[J],
+    workers: usize,
+    f: impl Fn(&J) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
+    let (next, stop, out_ref, f) = (&next, &stop, &out, &f);
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (0..workers.clamp(1, jobs.len().max(1)))
+            .map(|_| {
+                scope.spawn(move || -> Result<()> {
+                    while !stop.load(Ordering::SeqCst) {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(job) = jobs.get(i) else {
+                            break;
+                        };
+                        match f(job) {
+                            Ok(r) => lock(out_ref)?.push((i, r)),
+                            Err(e) => {
+                                stop.store(true, Ordering::SeqCst);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let mut first = Ok(());
+        for h in handles {
+            let r = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("a verify worker panicked"))
+                .and_then(|r| r);
+            if first.is_ok() {
+                first = r;
+            }
+        }
+        first
+    })?;
+    let mut done = out
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
+    done.sort_by_key(|x| x.0);
+    Ok(done.into_iter().map(|x| x.1).collect())
 }
 
 struct Deferred {
@@ -286,8 +340,8 @@ struct FileCursor {
     buf: Option<(Vec<u64>, RecordBatch)>,
 }
 
-struct Cursor<'a> {
-    table: &'a Table,
+struct Cursor {
+    table: Table,
     files: Vec<FileCursor>,
 }
 
@@ -299,12 +353,13 @@ fn package_oids(b: &RecordBatch) -> Result<Vec<u64>> {
         .to_vec())
 }
 
-impl<'a> Cursor<'a> {
-    fn open(o: &Options, table: &'a Table) -> Result<Self> {
+impl Cursor {
+    fn open(o: &Options, table: Table) -> Result<Self> {
+        let columns = table.reads();
         let files = (0..o.shards(table.name))
             .map(|s| -> Result<FileCursor> {
                 Ok(FileCursor {
-                    reader: parquet_batches(&o.out.join(o.file(table.name, s)))?,
+                    reader: parquet_columns(&o.out.join(o.file(table.name, s)), Some(&columns))?,
                     buf: None,
                 })
             })
@@ -322,7 +377,7 @@ impl<'a> Cursor<'a> {
                         Some(b) => {
                             let b = b?;
                             let oids = package_oids(&b)?;
-                            let d = decode(self.table, &b, ctx, &Side::None)?.cols.batch()?;
+                            let d = decode(&self.table, &b, ctx, &Side::None)?.cols.batch()?;
                             f.buf = Some((oids, d));
                         }
                     }
@@ -347,7 +402,7 @@ impl<'a> Cursor<'a> {
 struct Stream<'a> {
     table: &'a Table,
     reader: ParquetRecordBatchReader,
-    members: Vec<Cursor<'a>>,
+    members: Vec<Cursor>,
     carry: Vec<(&'static str, RecordBatch)>,
     pending: Vec<Piece>,
     buffered: usize,
@@ -693,7 +748,7 @@ fn verify_file(t: &Table, shard: usize, sh: &Shared, tables: &[Table]) -> Result
                 .iter()
                 .find(|x| x.name == *m)
                 .context("unknown member table")?;
-            Cursor::open(o, table)
+            Cursor::open(o, table.member_view(t.name == "groups"))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut stream = Stream {
@@ -727,34 +782,63 @@ fn verify_file(t: &Table, shard: usize, sh: &Shared, tables: &[Table]) -> Result
     };
     let mut rep = Report::default();
     let mut crep = Report::default();
-    for (r, spill) in raw.iter().enumerate() {
+    let containers = Table::plain("containers");
+    'buckets: for (r, spill) in raw.iter().enumerate() {
+        let csrc = match craw.get(r) {
+            Some(c) => sorted_spill(c.path())?,
+            None => None,
+        };
         let Some(src) = sorted_spill(spill.path())? else {
+            if let Some(cs) = csrc {
+                crep.rows_source += cs.num_rows() as u64;
+            }
             continue;
         };
-        rep.rows_source += src.num_rows() as u64;
-        let Some(dec) = stream.take(src.num_rows(), &sh.ctx)? else {
-            rep.example(format!("{}: package ended early", t.name));
-            break;
-        };
-        rep.rows_package += dec.rows() as u64;
-        compare(t, &src, &dec, &mut rep, pair.as_ref())?;
-        if t.name == "persons" {
-            let csrc = match craw.get(r) {
-                Some(c) => sorted_spill(c.path())?,
-                None => None,
+        let n = src.num_rows();
+        rep.rows_source += n as u64;
+        let src_oids = package_oids(&src)?;
+        let coids = csrc.as_ref().map(package_oids).transpose()?;
+        let mut cpos = 0;
+        let mut start = 0;
+        while start < n {
+            let len = CHUNK.min(n - start);
+            let Some(dec) = stream.take(len, &sh.ctx)? else {
+                rep.example(format!("{}: package ended early", t.name));
+                break 'buckets;
             };
-            let cdec = dec.containers.as_ref().map(|c| c.0.clone());
-            match (csrc, cdec) {
+            rep.rows_package += dec.rows() as u64;
+            compare(t, &src.slice(start, len), &dec, &mut rep, pair.as_ref())?;
+            start += len;
+            if t.name != "persons" {
+                continue;
+            }
+            let cs = match (&csrc, &coids) {
+                (Some(cs), Some(coids)) => {
+                    let end = if start == n {
+                        coids.len()
+                    } else {
+                        let hi = src_oids[start - 1];
+                        cpos + coids[cpos..].partition_point(|&x| x <= hi)
+                    };
+                    let part = cs.slice(cpos, end - cpos);
+                    cpos = end;
+                    Some(part)
+                }
+                _ => None,
+            };
+            let cd = dec.containers.as_ref().map(|c| c.0.clone());
+            match (cs, cd) {
                 (Some(cs), Some(cd)) => {
                     crep.rows_source += cs.num_rows() as u64;
                     crep.rows_package += cd.num_rows() as u64;
-                    let containers = Table::plain("containers");
-                    let piece = Piece {
-                        cols: cd,
-                        groups: None,
-                        containers: None,
-                    };
-                    compare(&containers, &cs, &piece, &mut crep, None)?;
+                    if cs.num_rows() + cd.num_rows() > 0 {
+                        let piece = Piece {
+                            cols: cd,
+                            groups: None,
+                            containers: None,
+                        };
+                        compare(&containers, &cs, &piece, &mut crep, None)?;
+                    }
                 }
                 (None, Some(cd)) => crep.rows_package += cd.num_rows() as u64,
                 (Some(cs), None) => crep.rows_source += cs.num_rows() as u64,
@@ -1045,33 +1129,36 @@ pub fn run(o: &Options, log: &Log) -> Result<Value> {
                 list_dirs.push(b);
             }
         }
-        let done: Vec<(String, Report)> = jobs
-            .par_iter()
-            .map(|(t, s)| -> Result<(String, Report)> {
-                let file = o.file(t.name, *s);
-                let result = job_dir(o, &file).join("report.json");
-                if result.exists() {
-                    let r: Report = serde_json::from_slice(&std::fs::read(&result)?)?;
-                    return Ok((t.name.to_owned(), r));
-                }
-                let t0 = Instant::now();
-                let r = verify_file(t, *s, &sh, &tables)
-                    .with_context(|| format!("verifying {file}"))?;
-                crate::io::write_json(&result, &r)?;
-                let raw = raw_spills(o, t.name);
-                clear(&raw[*s * VERIFY_BUCKETS..(*s + 1) * VERIFY_BUCKETS])?;
-                if t.name == "persons" {
-                    let craw = raw_spills(o, "containers");
-                    clear(&craw[*s * VERIFY_BUCKETS..(*s + 1) * VERIFY_BUCKETS])?;
-                }
-                log.line(&format!(
-                    "verified {file} in {:.0}s: {}",
-                    t0.elapsed().as_secs_f64(),
-                    r.json()
-                ));
-                Ok((t.name.to_owned(), r))
-            })
-            .collect::<Result<_>>()?;
+        let workers = if stage {
+            1
+        } else {
+            rayon::current_num_threads()
+        };
+        let done = each(&jobs, workers, |(t, s)| -> Result<(String, Report)> {
+            let file = o.file(t.name, *s);
+            let result = job_dir(o, &file).join("report.json");
+            if result.exists() {
+                let r: Report = serde_json::from_slice(&std::fs::read(&result)?)?;
+                return Ok((t.name.to_owned(), r));
+            }
+            let t0 = Instant::now();
+            let r =
+                verify_file(t, *s, &sh, &tables).with_context(|| format!("verifying {file}"))?;
+            crate::io::write_json(&result, &r)?;
+            let raw = raw_spills(o, t.name);
+            clear(&raw[*s * VERIFY_BUCKETS..(*s + 1) * VERIFY_BUCKETS])?;
+            if t.name == "persons" {
+                let craw = raw_spills(o, "containers");
+                clear(&craw[*s * VERIFY_BUCKETS..(*s + 1) * VERIFY_BUCKETS])?;
+            }
+            log.line(&format!(
+                "verified {file} in {:.0}s ({}): {}",
+                t0.elapsed().as_secs_f64(),
+                crate::pack::peak(),
+                r.json()
+            ));
+            Ok((t.name.to_owned(), r))
+        })?;
         for (k, r) in done {
             reports.entry(k).or_default().merge(r);
         }

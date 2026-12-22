@@ -347,7 +347,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
         Ok(())
     })?;
     fr.fact("source_closes_last_form", parser.closed());
-    fr.fact("package_fully_read", forms.done() && values.done());
+    fr.fact("package_fully_read", forms.done()? && values.done()?);
     fr.within("sum_p", "|sum - 1| <= 2^-12", sums, SUM);
     let mut members = Reader::new(vec![file_path(&o.out, "role_membership")], &["p"])?;
     let mut start = 0u64;
@@ -378,7 +378,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
             Ok(())
         },
     )?;
-    mr.fact("package_fully_read", members.done());
+    mr.fact("package_fully_read", members.done()?);
     mr.within("sum_p", "|sum - 1| <= 2^-12", msums, SUM);
     let cc = cluster_cols();
     let names: Vec<&str> = cc.iter().map(|x| x.name.as_str()).collect();

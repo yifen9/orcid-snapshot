@@ -15,7 +15,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::{concat, concat_batches};
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
+    ParquetRecordBatchReaderBuilder,
 };
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves,
@@ -28,7 +29,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -889,11 +890,65 @@ pub fn round_col(a: &ArrayRef) -> Result<ArrayRef> {
     Ok(f32a(f32s_of(a)?.into_iter().map(|v| v.map(r14)).collect()))
 }
 
+pub const BATCH: usize = 1 << 16;
+
+pub fn front(
+    buffer: &mut VecDeque<RecordBatch>,
+    buffered: &mut usize,
+    n: usize,
+) -> Vec<RecordBatch> {
+    let mut need = n.min(*buffered);
+    let mut parts = Vec::new();
+    while need > 0 {
+        let Some(b) = buffer.pop_front() else {
+            break;
+        };
+        if b.num_rows() <= need {
+            need -= b.num_rows();
+            *buffered -= b.num_rows();
+            parts.push(b);
+        } else {
+            parts.push(b.slice(0, need));
+            buffer.push_front(b.slice(need, b.num_rows() - need));
+            *buffered -= need;
+            need = 0;
+        }
+    }
+    parts
+}
+
+fn open_unit(u: &Unit, cols: &[String]) -> Result<(ParquetRecordBatchReader, Vec<usize>)> {
+    let file = File::open(&u.path)?;
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, u.meta.clone());
+    let schema = builder.schema().clone();
+    let roots: Vec<usize> = cols
+        .iter()
+        .map(|c| {
+            schema
+                .index_of(c)
+                .with_context(|| format!("{} has no column {c}", u.path.display()))
+        })
+        .collect::<Result<_>>()?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), roots.iter().copied());
+    let reader = builder
+        .with_projection(mask)
+        .with_row_groups(vec![u.group])
+        .with_batch_size(BATCH)
+        .build()?;
+    let projected = arrow_array::RecordBatchReader::schema(&reader);
+    let order = cols
+        .iter()
+        .map(|c| projected.index_of(c))
+        .collect::<Result<_, _>>()?;
+    Ok((reader, order))
+}
+
 pub struct Reader {
     units: Vec<Unit>,
     next: usize,
     cols: Vec<String>,
-    buffer: Vec<RecordBatch>,
+    live: Option<(ParquetRecordBatchReader, Vec<usize>)>,
+    buffer: VecDeque<RecordBatch>,
     buffered: usize,
     schema: Option<SchemaRef>,
 }
@@ -904,44 +959,182 @@ impl Reader {
             units: units(&files)?,
             next: 0,
             cols: cols.iter().map(|c| c.as_ref().to_string()).collect(),
-            buffer: Vec::new(),
+            live: None,
+            buffer: VecDeque::new(),
             buffered: 0,
             schema: None,
         })
     }
 
-    pub fn take(&mut self, n: usize) -> Result<RecordBatch> {
-        let cols: Vec<&str> = self.cols.iter().map(|c| c.as_str()).collect();
-        while self.buffered < n {
-            let u = self
-                .units
-                .get(self.next)
-                .with_context(|| format!("package ends {} rows early", n - self.buffered))?;
-            let b = read_unit(u, &cols)?;
+    fn pull(&mut self) -> Result<bool> {
+        loop {
+            if let Some((reader, order)) = &mut self.live {
+                if let Some(b) = reader.next() {
+                    let b = b?.project(order)?;
+                    self.schema.get_or_insert_with(|| b.schema());
+                    self.buffered += b.num_rows();
+                    self.buffer.push_back(b);
+                    return Ok(true);
+                }
+                self.live = None;
+            }
+            let Some(u) = self.units.get(self.next) else {
+                return Ok(false);
+            };
+            self.live = Some(open_unit(u, &self.cols)?);
             self.next += 1;
-            self.schema.get_or_insert_with(|| b.schema());
-            self.buffered += b.num_rows();
-            self.buffer.push(b);
         }
-        if self.schema.is_none() {
-            let u = self.units.first().context("empty package")?;
-            self.schema = Some(read_unit(u, &cols)?.schema());
-        }
-        let schema = self.schema.clone().context("empty package")?;
-        let all = concat_batches(&schema, &self.buffer)?;
-        let out = all.slice(0, n);
-        let left = all.num_rows() - n;
-        self.buffer = if left > 0 {
-            vec![all.slice(n, left)]
-        } else {
-            Vec::new()
-        };
-        self.buffered = left;
-        Ok(out)
     }
 
-    pub fn done(&self) -> bool {
-        self.buffered == 0 && self.next == self.units.len()
+    fn schema(&mut self) -> Result<SchemaRef> {
+        if let Some(s) = &self.schema {
+            return Ok(s.clone());
+        }
+        let u = self.units.first().context("empty package")?;
+        let (reader, order) = open_unit(u, &self.cols)?;
+        let s = Arc::new(arrow_array::RecordBatchReader::schema(&reader).project(&order)?);
+        self.schema = Some(s.clone());
+        Ok(s)
+    }
+
+    pub fn take_some(&mut self, n: usize) -> Result<RecordBatch> {
+        while self.buffered < n && self.pull()? {}
+        let parts = front(&mut self.buffer, &mut self.buffered, n);
+        let schema = self.schema()?;
+        Ok(concat_batches(&schema, &parts)?)
+    }
+
+    pub fn take(&mut self, n: usize) -> Result<RecordBatch> {
+        let b = self.take_some(n)?;
+        if b.num_rows() < n {
+            bail!("package ends {} rows early", n - b.num_rows());
+        }
+        Ok(b)
+    }
+
+    pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.buffer.is_empty() && !self.pull()? {
+            return Ok(None);
+        }
+        let b = self.buffer.pop_front();
+        if let Some(b) = &b {
+            self.buffered -= b.num_rows();
+        }
+        Ok(b)
+    }
+
+    pub fn done(&mut self) -> Result<bool> {
+        while self.buffered == 0 && self.pull()? {}
+        Ok(self.buffered == 0)
+    }
+}
+
+type Map<'a, T> = Box<dyn Fn(RecordBatch) -> Result<T> + Sync + 'a>;
+
+pub struct Pull<'a, T> {
+    units: Vec<Unit>,
+    next: usize,
+    cols: Vec<String>,
+    map: Map<'a, T>,
+    queue: VecDeque<T>,
+}
+
+impl<'a, T: Send> Pull<'a, T> {
+    pub fn new(
+        files: &[PathBuf],
+        cols: &[&str],
+        map: impl Fn(RecordBatch) -> Result<T> + Sync + 'a,
+    ) -> Result<Self> {
+        Ok(Self {
+            units: units(files)?,
+            next: 0,
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            map: Box::new(map),
+            queue: VecDeque::new(),
+        })
+    }
+
+    pub fn next(&mut self) -> Result<Option<T>> {
+        if self.queue.is_empty() && self.next < self.units.len() {
+            let end = (self.next + rayon::current_num_threads() * 2).min(self.units.len());
+            let cols: Vec<&str> = self.cols.iter().map(|c| c.as_str()).collect();
+            let map = &self.map;
+            let out: Vec<Result<T>> = self.units[self.next..end]
+                .par_iter()
+                .map(|u| {
+                    read_unit(u, &cols)
+                        .and_then(&**map)
+                        .with_context(|| format!("{} row group {}", u.path.display(), u.group))
+                })
+                .collect();
+            self.next = end;
+            for t in out {
+                self.queue.push_back(t?);
+            }
+        }
+        Ok(self.queue.pop_front())
+    }
+}
+
+pub struct Rows<'a> {
+    pull: Pull<'a, RecordBatch>,
+    buffer: VecDeque<RecordBatch>,
+    buffered: usize,
+    schema: Option<SchemaRef>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn shard(files: &[PathBuf], cols: &[&str], s: usize) -> Result<Self> {
+        Ok(Self {
+            pull: Pull::new(files, cols, move |b| {
+                let c = codes(&b)?;
+                filter(&b, &in_shard(&c, s))
+            })?,
+            buffer: VecDeque::new(),
+            buffered: 0,
+            schema: None,
+        })
+    }
+
+    fn pull(&mut self) -> Result<bool> {
+        let Some(b) = self.pull.next()? else {
+            return Ok(false);
+        };
+        self.schema.get_or_insert_with(|| b.schema());
+        self.buffered += b.num_rows();
+        self.buffer.push_back(b);
+        Ok(true)
+    }
+
+    pub fn take_some(&mut self, n: usize) -> Result<RecordBatch> {
+        while self.buffered < n && self.pull()? {}
+        if self.schema.is_none() {
+            self.pull()?;
+        }
+        let schema = self.schema.clone().context("no rows read")?;
+        let parts = front(&mut self.buffer, &mut self.buffered, n);
+        Ok(concat_batches(&schema, &parts)?)
+    }
+
+    pub fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.buffer.is_empty() && !self.pull()? {
+            return Ok(None);
+        }
+        let b = self.buffer.pop_front();
+        if let Some(b) = &b {
+            self.buffered -= b.num_rows();
+        }
+        Ok(b)
+    }
+
+    pub fn rest(&mut self) -> Result<u64> {
+        let mut n = self.buffered as u64;
+        self.buffer.clear();
+        self.buffered = 0;
+        while let Some(b) = self.pull.next()? {
+            n += b.num_rows() as u64;
+        }
+        Ok(n)
     }
 }
 
