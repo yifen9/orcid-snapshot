@@ -227,6 +227,6 @@ pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value>
         "layout": format!("one file per table except {} split into {SHARDS} shards by shard(oid); packing used {BUCKETS} oid ranges internally, which leave no trace in the files", o.sharded.join(", ")),
         "tables": tjson,
         "dictionaries": djson,
-        "copied": COPIED.iter().map(|f| json!({"file": size(f), "rule": "byte-for-byte copy of the extraction output"})).collect::<Vec<_>>(),
+        "copied": COPIED.iter().map(|f| json!({"file": size(f), "rule": "the extraction output's bytes; in a JSON file each data root at the start of a string is written as its directory name"})).collect::<Vec<_>>(),
     }))
 }

@@ -45,6 +45,7 @@ pub const NONE: u64 = u64::MAX;
 pub struct Options {
     pub align: PathBuf,
     pub union: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub out: PathBuf,
     pub parts: Vec<String>,
     pub sample: bool,
@@ -74,7 +75,7 @@ const UNION_DIRS: [&str; 4] = [
     "person_year_topics",
     "person_first_year",
 ];
-const UNION_LINKS: [&str; 3] = ["work_topics", "summary.json", "evidence.log"];
+const UNION_LINKS: [&str; 2] = ["work_topics", "summary.json"];
 const PRIVATE: [&str; 9] = [
     "given_names",
     "family_name",
@@ -275,6 +276,18 @@ fn privacy(o: &Options) -> Result<Report> {
                 !PRIVATE.contains(&top) || (ext && SOURCE_NAMES.contains(&top))
             });
             r.fact(&format!("no_private_columns_in_{name}"), clean);
+        } else if path.is_file() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let raw = std::fs::read(&path)?;
+            let text = if path.extension().is_some_and(|e| e == "zst") {
+                zstd::stream::decode_all(raw.as_slice())?
+            } else {
+                raw
+            };
+            r.fact(
+                &format!("no_local_path_in_{name}"),
+                !crate::pack::local(&text),
+            );
         }
     }
     Ok(r)
@@ -1331,8 +1344,13 @@ pub fn bytes_of(files: &[PathBuf]) -> u64 {
         .sum()
 }
 
-pub fn copy_zstd(src: &Path, dst: &Path, level: i32) -> Result<u64> {
+pub fn portable(o: &Options, src: &Path) -> Result<Vec<u8>> {
     let raw = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    Ok(crate::pack::portable(&raw, &o.roots))
+}
+
+pub fn copy_zstd(o: &Options, src: &Path, dst: &Path, level: i32) -> Result<u64> {
+    let raw = portable(o, src)?;
     let packed = zstd::bulk::compress(&raw, level)?;
     write_bytes(dst, &packed)?;
     Ok(packed.len() as u64)

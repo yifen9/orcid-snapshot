@@ -551,6 +551,7 @@ fn options(dir: &Path) -> Options {
     Options {
         align: dir.join("align"),
         union: dir.join("union"),
+        roots: Vec::new(),
         out: dir.join("out"),
         parts: Vec::new(),
         sample: false,

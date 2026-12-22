@@ -66,6 +66,7 @@ pub const DICTIONARIES: [&str; 4] = [TEMPLATES, TITLES, JOURNALS, LISTS];
 
 pub struct Options {
     pub source: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub out: PathBuf,
     pub spill: PathBuf,
     pub sharded: Vec<String>,
@@ -789,7 +790,7 @@ pub fn pack(o: &Options, log: &Log) -> Result<()> {
     for f in COPIED {
         let path = o.out.join(f);
         if !path.exists() {
-            write_bytes(&path, &std::fs::read(o.source.join(f))?)?;
+            write_bytes(&path, &copied(o, f)?)?;
         }
     }
     if o.encoded().exists() {
@@ -800,6 +801,16 @@ pub fn pack(o: &Options, log: &Log) -> Result<()> {
         started.elapsed().as_secs_f64()
     ));
     Ok(())
+}
+
+pub fn copied(o: &Options, file: &str) -> Result<Vec<u8>> {
+    let path = o.source.join(file);
+    let raw = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(if file.ends_with(".json") {
+        crate::pack::portable(&raw, &o.roots)
+    } else {
+        raw
+    })
 }
 
 pub fn fragment(o: &Options) -> Result<Value> {

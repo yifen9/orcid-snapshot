@@ -6,8 +6,8 @@ use super::transform::{
 };
 use super::write::{parquet_batches, read_parquet, rows_of};
 use super::{
-    COPIED, DICTIONARIES, Options, SOURCES, VERIFY_BUCKETS, blocks, clear, cuts_of, load_templates,
-    oids_of, read_block, route, sorted_spill, spill_set, with_keys,
+    COPIED, DICTIONARIES, Options, SOURCES, VERIFY_BUCKETS, blocks, clear, copied, cuts_of,
+    load_templates, oids_of, read_block, route, sorted_spill, spill_set, with_keys,
 };
 use crate::io::Log;
 use anyhow::{Context, Result, bail};
@@ -1114,10 +1114,7 @@ pub fn run(o: &Options, log: &Log) -> Result<Value> {
     let copied: BTreeMap<&str, bool> = COPIED
         .iter()
         .map(|f| -> Result<(&str, bool)> {
-            Ok((
-                *f,
-                std::fs::read(o.out.join(f))? == std::fs::read(o.source.join(f))?,
-            ))
+            Ok((*f, std::fs::read(o.out.join(f))? == copied(o, f)?))
         })
         .collect::<Result<_>>()?;
     let mut tables_json = serde_json::Map::new();

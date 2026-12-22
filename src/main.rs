@@ -72,6 +72,7 @@ fn package_run(args: PackageArgs) -> Result<pack::Run> {
         source: config.out_dir(),
         align: config.align_dir(),
         union: config.evidence_dir().join("union"),
+        roots: vec![config.root(), config.openalex_root()],
         out,
         parts: args.parts,
         sample: args.sample,

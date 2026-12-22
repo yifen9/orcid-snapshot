@@ -22,10 +22,7 @@ const COUNTS: [&str; 7] = [
     "topic_works",
     "share_sum",
 ];
-const TEXT: [(&str, &str); 2] = [
-    ("summary.json", "union_summary.json"),
-    ("evidence.log", "union_evidence.log"),
-];
+const TEXT: [(&str, &str); 1] = [("summary.json", "union_summary.json")];
 
 fn files(o: &Options, name: &str) -> Result<Vec<PathBuf>> {
     parts(&o.union.join(name))
@@ -87,7 +84,7 @@ pub fn work_attrs(rows: Vec<Vec<Attr>>) -> Result<Vec<Attr>> {
 }
 
 fn works_ready(o: &Options, log: &Log, kinds: &[String]) -> Result<Vec<u64>> {
-    let path = file_path(&o.out, "works");
+    let path = file_path(&o.out, "union_works");
     if path.exists() {
         let b = load_all(&[path], &["work_id"])?;
         return Ok(prim::<UInt64Type>(&b, "work_id")?.values().to_vec());
@@ -330,7 +327,7 @@ fn pwu_cols() -> Vec<Col> {
             DataType::UInt32,
             Enc::Bss,
             19,
-            "row index into works.parquet; work_id, work_type and n_authors are that row's",
+            "row index into union_works.parquet; work_id, work_type and n_authors are that row's",
         ),
         col("rank", DataType::UInt16, Enc::Bss, 19, same),
         col("position", DataType::UInt8, Enc::Bss, 19, same),
@@ -547,7 +544,7 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
     let yw = assemble(o, log, &yt, &notes)?;
     let fw = assemble(o, log, &ft, &notes)?;
     let tw = assemble(o, log, &tt, &notes)?;
-    let ww = written(&file_path(&o.out, "works"))?;
+    let ww = written(&file_path(&o.out, "union_works"))?;
     let wtc = wt_cols();
     let wpath = file_path(&o.out, "work_topics");
     if !wpath.exists() {
@@ -566,13 +563,13 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
     for (from, to) in TEXT {
         let dst = o.out.join(to);
         if !dst.exists() {
-            write_bytes(&dst, &std::fs::read(o.union.join(from))?)?;
+            write_bytes(&dst, &portable(o, &o.union.join(from))?)?;
         }
-        text.push(json!({"file": to, "source": format!("union/{from}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "byte copy"}));
+        text.push(json!({"file": to, "source": format!("union/{from}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "the source bytes with each data root at the start of a string written as its directory name"}));
     }
     Ok(json!([
-        doc("person_works_union", "union/person_works_union/*.parquet", &pw, &pt.cols, HUGE, "orcid stored; work_id, work_type, n_authors through works.parquet", json!({})),
-        doc("works", "distinct work_id of union/person_works_union", &[ww], &works_cols(), BIG, "row index is the code used by person_works_union.work", json!({})),
+        doc("person_works_union", "union/person_works_union/*.parquet", &pw, &pt.cols, HUGE, "orcid stored; work_id, work_type, n_authors through union_works.parquet", json!({})),
+        doc("union_works", "distinct work_id of union/person_works_union", &[ww], &works_cols(), BIG, "row index is the code used by person_works_union.work", json!({})),
         doc("person_years", "union/person_years/*.parquet", &yw, &yt.cols, BIG,
             "no key columns: in each shard, row i is the i-th distinct (orcid, year) of person_works_union in row order", json!({})),
         doc("person_year_topics", "union/person_year_topics/*.parquet", &tw, &tt.cols, BIG,
@@ -588,7 +585,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let kinds = kinds_of(o)?;
     let list: Vec<&str> = kinds.iter().map(|x| x.as_str()).collect();
     let wb = load_all(
-        &[file_path(&o.out, "works")],
+        &[file_path(&o.out, "union_works")],
         &["work_id", "work_type", "n_authors"],
     )?;
     let wid = prim::<UInt64Type>(&wb, "work_id")?.values().to_vec();
@@ -830,7 +827,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     );
     let mut xr = Report::new("union_text");
     for (from, to) in TEXT {
-        let a = std::fs::read(o.union.join(from))?;
+        let a = portable(o, &o.union.join(from))?;
         let b = std::fs::read(o.out.join(to))?;
         xr.fact(to, a == b);
         xr.source_rows += 1;
@@ -841,7 +838,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     pr.source_bytes = bytes_of(&files(o, "person_works_union")?);
     pr.package_bytes = bytes_of(&[
         file_path(&o.out, "person_works_union"),
-        file_path(&o.out, "works"),
+        file_path(&o.out, "union_works"),
     ]);
     yr.source_bytes = bytes_of(&files(o, "person_years")?);
     yr.package_bytes = bytes_of(&[file_path(&o.out, "person_years")]);

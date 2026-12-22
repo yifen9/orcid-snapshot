@@ -269,9 +269,9 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
         let name = format!("{m}_model.json");
         let dst = o.out.join(format!("{name}.zst"));
         if !dst.exists() {
-            copy_zstd(&o.align.join(&name), &dst, 19)?;
+            copy_zstd(o, &o.align.join(&name), &dst, 19)?;
         }
-        models.push(json!({"file": format!("{name}.zst"), "source": format!("align/{name}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "zstd decompression gives the source bytes"}));
+        models.push(json!({"file": format!("{name}.zst"), "source": format!("align/{name}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "zstd decompression gives the source bytes with each data root at the start of a string written as its directory name"}));
     }
     Ok(json!([
         doc("role_forms", "align/role_forms.parquet (form columns)", &[written(&fpath)?], &fc, BIG,
@@ -407,7 +407,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     }
     for m in MODELS {
         let name = format!("{m}_model.json");
-        let raw = std::fs::read(o.align.join(&name))?;
+        let raw = portable(o, &o.align.join(&name))?;
         let packed = std::fs::read(o.out.join(format!("{name}.zst")))?;
         let back = zstd::bulk::decompress(&packed, raw.len().max(1) * 2)?;
         jr.fact(&name, back == raw);

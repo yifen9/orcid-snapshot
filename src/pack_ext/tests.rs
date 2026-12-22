@@ -898,6 +898,7 @@ fn a_rerun_skips_complete_files_and_rebuilds_missing_ones_byte_for_byte() {
     tiny_release(&source);
     let o = Options {
         source,
+        roots: Vec::new(),
         out: dir.path().join("out"),
         spill: dir.path().join("spill"),
         sharded: vec!["works".to_owned()],

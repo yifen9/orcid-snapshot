@@ -137,6 +137,43 @@ pub fn commit(file: File, temporary: &Path, path: &Path) -> Result<()> {
     std::fs::rename(temporary, path).with_context(|| format!("renaming to {}", path.display()))
 }
 
+pub fn portable(raw: &[u8], roots: &[PathBuf]) -> Vec<u8> {
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = roots
+        .iter()
+        .filter_map(|r| {
+            let name = r.file_name()?;
+            Some((
+                [b"\"", r.as_os_str().as_encoded_bytes()].concat(),
+                [b"\"", name.as_encoded_bytes()].concat(),
+            ))
+        })
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match pairs.iter().find(|(from, _)| raw[i..].starts_with(from)) {
+            Some((from, to)) => {
+                out.extend_from_slice(to);
+                i += from.len();
+            }
+            None => {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+pub fn local(raw: &[u8]) -> bool {
+    let home = std::env::var_os("HOME")
+        .map(|h| h.into_encoded_bytes())
+        .filter(|h| !h.is_empty());
+    raw.windows(2).any(|w| w == b"\"/")
+        || home.is_some_and(|h| raw.windows(h.len()).any(|w| w == h.as_slice()))
+}
+
 pub fn side(out: &Path) -> PathBuf {
     let mut name = out.file_name().unwrap_or_default().to_os_string();
     name.push(".pack");
@@ -157,6 +194,7 @@ pub struct Run {
     pub source: PathBuf,
     pub align: PathBuf,
     pub union: PathBuf,
+    pub roots: Vec<PathBuf>,
     pub out: PathBuf,
     pub parts: Vec<String>,
     pub sample: bool,
@@ -182,6 +220,7 @@ impl Run {
     fn ext(&self) -> pack_ext::Options {
         pack_ext::Options {
             source: self.source.clone(),
+            roots: self.roots.clone(),
             out: self.out.clone(),
             spill: side(&self.out).join("spill"),
             sharded: vec!["works".to_owned()],
@@ -193,6 +232,7 @@ impl Run {
         pack_aln::Options {
             align: self.align.clone(),
             union: self.union.clone(),
+            roots: self.roots.clone(),
             out: self.out.clone(),
             parts,
             sample: self.sample,
@@ -261,7 +301,7 @@ fn schema(r: &Run) -> Result<()> {
             "release": r.release,
             "tool": format!("orcid-snapshot package {}", env!("GIT_REV")),
             "sample": if r.sample {
-                json!(format!("persons whose ORCID code c has splitmix64(c) >> {} = 0 (1 in {}), with every row keyed by them; in the extraction part the dictionaries and url templates are built from the sample and the copied files describe the whole extraction; in the alignment part role_forms, role_membership, role_clusters, the models, work_topics and the union text are whole", 64 - SAMPLE_BITS, 1u64 << SAMPLE_BITS))
+                json!(format!("persons whose ORCID code c has splitmix64(c) >> {} = 0 (1 in {}), with every row keyed by them; in the extraction part the dictionaries and url templates are built from the sample and the copied files describe the whole extraction; in the alignment part role_forms, role_membership, role_clusters, the models, work_topics and the union summary are whole", 64 - SAMPLE_BITS, 1u64 << SAMPLE_BITS))
             } else {
                 Value::Null
             },
@@ -277,4 +317,26 @@ fn schema(r: &Run) -> Result<()> {
             "files": files.iter().map(|(f, b)| json!({"file": f, "bytes": b})).collect::<Vec<_>>(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shipped_json_names_each_data_root_by_its_directory_and_holds_no_local_path() {
+        let roots = [
+            PathBuf::from("/d/data/orcid"),
+            PathBuf::from("/d/data/openalex"),
+        ];
+        let raw = br#"{"out": "/d/data/orcid/2026-10", "topics": "/d/data/openalex/2026-10-14/topics.parquet", "note": "a/b"}"#;
+        let shipped = portable(raw, &roots);
+        assert_eq!(
+            String::from_utf8_lossy(&shipped),
+            r#"{"out": "orcid/2026-10", "topics": "openalex/2026-10-14/topics.parquet", "note": "a/b"}"#
+        );
+        assert!(local(raw));
+        assert!(!local(&shipped));
+        assert!(local(&portable(br#"{"x": "/elsewhere/file"}"#, &roots)));
+    }
 }

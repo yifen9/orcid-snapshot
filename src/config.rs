@@ -125,8 +125,12 @@ impl Config {
         self.root().join("ref")
     }
 
+    pub fn openalex_root(&self) -> PathBuf {
+        home(&self.openalex.root)
+    }
+
     pub fn snapshot_dir(&self) -> PathBuf {
-        home(&self.openalex.root).join(&self.openalex.release)
+        self.openalex_root().join(&self.openalex.release)
     }
 
     pub fn align_dir(&self) -> PathBuf {
