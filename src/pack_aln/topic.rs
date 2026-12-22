@@ -297,7 +297,7 @@ fn topic_m_cols() -> Vec<Col> {
             DataType::Float32,
             Enc::Bss,
             19,
-            "fields_internal[k], rounded; all 26 null means fields_internal equals fields",
+            "fields_internal[k], rounded; in a row either all 26 are null, meaning fields_internal equals the decoded fields, or none is",
         ));
     }
     v
@@ -325,7 +325,7 @@ fn topic_c_cols() -> Vec<Col> {
             DataType::Float32,
             Enc::Bss,
             19,
-            "rounded, remainder row as p; null means equal to p",
+            "rounded; null means equal to this row's p; on the remainder row (topic_id null) a stored value is max(1 - sum of the segment's other decoded p_internal, 0), nulls replaced by p before the sum",
         ),
     ]
 }
@@ -419,8 +419,8 @@ pub fn pack_topic(o: &Options, log: &Log) -> Result<Value> {
             &mw,
             &mt.cols,
             BIG,
-            "no key columns: in each shard, row i is the i-th org_mentions row of that shard with table affiliations (code 0); orcid, put_code and section are that row's; fields = [f00..f25], fields_internal = [fi00..fi25], or fields when all fi are null",
-            json!({"fields_internal_null_rows": note_sum(&notes, "fields_internal_null_rows"), "order": "org_mentions order, not the source's (orcid, put_code, section) order"})
+            "no key columns: in each shard, row i is the i-th org_mentions row of that shard with table affiliations (code 0); orcid = decode_orcid(that row's orcid), put_code = that row's put_code, section = conventions.sections[that row's section]; fields = [f00..f25], fields_internal = [fi00..fi25], or fields when all fi are null",
+            json!({"fields_internal_null_rows": note_sum(&notes, "fields_internal_null_rows"), "order": "org_mentions order, not the source's, which is by orcid, put_code, section"})
         ),
         doc(
             "topic_candidates",
@@ -429,7 +429,7 @@ pub fn pack_topic(o: &Options, log: &Log) -> Result<Value> {
             &ct.cols,
             HUGE,
             "no key columns: in each shard the rows split into segments, one per topic_mentions row in order, each ending at its row with topic_id null",
-            json!({})
+            json!({"order": "topic_mentions order; within a segment the source order, rank ascending with the remainder row last"})
         ),
     ]))
 }
@@ -632,7 +632,7 @@ fn vector_cols() -> Vec<Col> {
                 DataType::Float32,
                 Enc::Bss,
                 if [2, 4, 5, 6].contains(&b) { 19 } else { 22 },
-                "rounded p_internal of bin b; rows are distinct rounded vectors numbered by first appearance in role_bins order",
+                "pK is the rounded p_internal of bin K; rows are distinct rounded vectors numbered by first appearance in role_bins order",
             )
         })
         .collect()
@@ -719,8 +719,8 @@ pub fn pack_role(o: &Options, log: &Log) -> Result<Value> {
             &mw,
             &mt.cols,
             BIG,
-            "no key columns: in each shard, row i is the i-th org_mentions row of that shard with table affiliations; orcid, put_code and section are that row's",
-            json!({"order": "org_mentions order, not the source's (orcid, section, put_code) order"})
+            "no key columns: in each shard, row i is the i-th org_mentions row of that shard with table affiliations; orcid = decode_orcid(that row's orcid), put_code = that row's put_code, section = conventions.sections[that row's section]",
+            json!({"order": "org_mentions order, not the source's, which is by orcid, then section in the order of conventions.sections, then put_code"})
         ),
         doc(
             "role_bins",
@@ -729,7 +729,7 @@ pub fn pack_role(o: &Options, log: &Log) -> Result<Value> {
             &ct.cols,
             BIG,
             "one row per cell (mention, measure); in each shard the cells follow role_mentions rows in order, each mention having one cell per measure of conventions.measures_by_section[section] in that order; a cell expands to 8 source rows bin 0..7 with measured = measured_bin is not null, p_internal = the vector, p = one-hot(measured_bin) when measured, else p_internal",
-            json!({})
+            json!({"order": "role_mentions order, then measure in measures_by_section[section] order, then bin 0..7; the source follows its own role_mentions order instead"})
         ),
         doc(
             "role_bin_vectors",

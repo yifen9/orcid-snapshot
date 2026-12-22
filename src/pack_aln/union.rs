@@ -565,17 +565,17 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
         if !dst.exists() {
             write_bytes(&dst, &portable(o, &o.union.join(from))?)?;
         }
-        text.push(json!({"file": to, "source": format!("union/{from}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "the source bytes with each data root at the start of a string written as its directory name"}));
+        text.push(json!({"file": to, "source": format!("union/{from}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": format!("the source bytes, except that {}", crate::pack::portable_rule(&o.roots))}));
     }
     Ok(json!([
         doc("person_works_union", "union/person_works_union/*.parquet", &pw, &pt.cols, HUGE, "orcid stored; work_id, work_type, n_authors through union_works.parquet", json!({})),
         doc("union_works", "distinct work_id of union/person_works_union", &[ww], &works_cols(), BIG, "row index is the code used by person_works_union.work", json!({})),
         doc("person_years", "union/person_years/*.parquet", &yw, &yt.cols, BIG,
-            "no key columns: in each shard, row i is the i-th distinct (orcid, year) of person_works_union in row order", json!({})),
+            "no key columns: within a shard the person_works_union rows of each orcid, and within it of each year, are contiguous, and row i belongs to the i-th run of equal (orcid, year) in row order", json!({})),
         doc("person_year_topics", "union/person_year_topics/*.parquet", &tw, &tt.cols, BIG,
             "no key columns: in each shard, person_years row i owns the next n_topics[i] rows and gives their orcid and year", json!({})),
         doc("person_first_year", "union/person_first_year/*.parquet", &fw, &ft.cols, BIG,
-            "no key columns: in each shard, row i is the i-th distinct orcid of person_works_union in row order", json!({})),
+            "no key columns: within a shard the person_works_union rows of each orcid are contiguous, and row i belongs to the i-th run of equal orcid in row order", json!({})),
         doc("work_topics", "union/work_topics/*.parquet", &[wtw], &wtc, BIG, "sorted by (work_id, topic_id), unique; the source's file split carries no meaning", json!({})),
         {"table": "union_text", "files": text},
     ]))

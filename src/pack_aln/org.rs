@@ -462,6 +462,7 @@ fn rounded(b: &RecordBatch, name: &str) -> Result<ArrayRef> {
 }
 
 const R: &str = "rounded, see conventions.rounding";
+const CLAMPED: &str = "clamped_remainders counts, over the four remainder columns of all mentions (the masked ones only for labelled mentions), the cases where the float64 sum of the stored candidate values in row order plus the none value exceeds 1; there the remainder is 0 and the distribution sums to at most 1 + 2^-15";
 const SAME: &str = "as in the source";
 
 fn dist_cols(level_masked: i32) -> Vec<Col> {
@@ -473,7 +474,7 @@ fn dist_cols(level_masked: i32) -> Vec<Col> {
             f.clone(),
             Enc::Plain,
             22,
-            "remainder: max(1 - p_none - sum of the mention's stored candidate p, 0)",
+            "remainder: max(1 - p_none - sum of the mention's stored candidate p, 0), see conventions.remainder",
         ),
         col("p_none_internal", f.clone(), Enc::Plain, 22, R),
         col(
@@ -502,14 +503,14 @@ fn dist_cols(level_masked: i32) -> Vec<Col> {
             f.clone(),
             Enc::Plain,
             22,
-            "rounded; for labelled mentions a null means equal to p_none_internal",
+            "rounded; null in the source when unlabelled; for labelled mentions a null means equal to p_none_internal",
         ),
         col(
             "p_other_masked_internal",
             f,
             Enc::Plain,
             22,
-            "remainder over p_masked_internal; for labelled mentions a null means equal to p_other_internal",
+            "remainder max(1 - p_none_masked_internal - sum of decoded candidate p_masked_internal, 0); null when unlabelled; for labelled mentions a null means equal to p_other_internal",
         ),
     ]
 }
@@ -871,11 +872,11 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
     Ok(json!([
         doc(
             "ror",
-            "ROR ids referenced by org_mentions.own_rors, org_mentions.top_ror and org_candidates.ror, sorted",
+            "ROR ids referenced by the source org_mentions.own_rors, org_mentions.top_ror and org_candidates.ror of the packed persons, the candidate rows dropped by conventions.candidate_drop included, sorted by byte order",
             &[rw],
             &ror_cols(),
             BIG,
-            "row index is the code",
+            "the 0-based row index is the code",
             json!({})
         ),
         doc(
@@ -885,7 +886,7 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
             &mt.cols,
             BIG,
             "orcid, table, put_code, host_index stored",
-            json!({"clamped_remainders": clamps, "clamped": "remainders whose rounded members already sum above 1; the remainder is 0 and the distribution sums to at most 1 + 2^-15"})
+            json!({"clamped_remainders": clamps, "clamped": CLAMPED})
         ),
         doc(
             "org_candidates",
@@ -1105,7 +1106,7 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
             &mt.cols,
             BIG,
             "no key columns: the rows are the org_mentions rows with has_place true, in the same order; orcid, put_code, host_index, table, section, city_norm, region_norm and country are those of that org_mentions row",
-            json!({"clamped_remainders": clamps})
+            json!({"clamped_remainders": clamps, "clamped": CLAMPED})
         ),
         doc(
             "place_candidates",
@@ -1113,7 +1114,7 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
             &cw,
             &ct.cols,
             BIG,
-            "no key columns: within the same shard order, place mention i owns the next n_kept[i] rows",
+            "no key columns: within the same shard order, place mention i owns the next n_kept[i] rows; orcid, put_code, host_index and table repeat that place mention's",
             json!({"dropped_rows": dropped, "dropped": "rows with p, p_internal, p_masked, p_masked_internal all below 2^-16 are absent, see conventions.candidate_drop"})
         ),
     ]))

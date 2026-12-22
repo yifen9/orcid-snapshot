@@ -16,16 +16,21 @@ fn rule_text(rule: &Rule) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(" || ");
-            let base =
-                format!("{body} (null when any named column is null; numbers in plain decimal)");
+            let body = if parts.iter().any(|p| matches!(p, Part::Col(_))) {
+                format!(
+                    "{body} (null when a column named in it is null; numbers written in plain decimal)"
+                )
+            } else {
+                body
+            };
             match when {
-                Some(w) => format!("{base}, only when {w} is non-null, else null"),
-                None => base,
+                Some(w) => format!("else, when {w} is non-null, {body}; else null"),
+                None => format!("else {body}"),
             }
         }
-        Rule::Coalesce(a, b) => format!("coalesce({a}, {b})"),
+        Rule::Coalesce(a, b) => format!("else coalesce({a}, {b})"),
         Rule::Pad(c, w) => format!(
-            "{c} written in decimal, left-padded with '0' to at least {w} digits; null when {c} is null"
+            "else {c} written in decimal, left-padded with '0' to at least {w} digits (null when {c} is null)"
         ),
     }
 }
@@ -45,16 +50,16 @@ fn columns_of(t: &Table) -> (Map<String, Value>, Vec<Value>) {
                 rules.insert(
                     format!("{c}_x"),
                     json!(format!(
-                        "literal source {c} when it is not a well-formed timestamp string"
+                        "literal source {c} when it is not a well-formed timestamp string (functions.timestamp_string)"
                     )),
                 );
             }
             Tr::Ts(c, Some(b)) => {
-                rules.insert(format!("{c}_d"), json!(format!("{c} = {c}_x when {c}_x is non-null, else format_ts({c}_d + base_ms(decoded {b})), null when both are null; base_ms(s) is the epoch milliseconds of s when s is a well-formed timestamp string, else 0")));
+                rules.insert(format!("{c}_d"), json!(format!("{c} = {c}_x when {c}_x is non-null, else format_ts({c}_d + base_ms(decoded {b})), null when both are null; base_ms as in functions.timestamp_string")));
                 rules.insert(
                     format!("{c}_x"),
                     json!(format!(
-                        "literal source {c} when it is not a well-formed timestamp string"
+                        "literal source {c} when it is not a well-formed timestamp string (functions.timestamp_string)"
                     )),
                 );
             }
@@ -62,7 +67,7 @@ fn columns_of(t: &Table) -> (Map<String, Value>, Vec<Value>) {
                 rules.insert(
                     format!("{c}_x"),
                     json!(format!(
-                        "{c} = null when bit {bit} of xn is set, else {c}_x when non-null, else {}",
+                        "{c} = null when bit {bit} of xn is set; else {c}_x when {c}_x is non-null; {}",
                         rule_text(rule)
                     )),
                 );
@@ -121,7 +126,7 @@ fn columns_of(t: &Table) -> (Map<String, Value>, Vec<Value>) {
         }
     }
     if bit > 0 {
-        rules.insert("xn".into(), json!("bitmask (null = 0) of derived columns whose source value is null although the rule gives a value; bits listed under derived; derived columns are decoded in increasing bit order, after every stored column, and each rule reads the decoded values of the columns it names"));
+        rules.insert("xn".into(), json!("bitmask (null = 0) of derived columns whose source value is null although the rule gives a value; bits listed under derived; the stored columns are decoded in the listed column order, then the derived columns in increasing bit order, and each rule reads the decoded values of the columns it names"));
     }
     (rules, derived)
 }
@@ -168,7 +173,7 @@ pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value>
             "files": names.iter().map(|n| size(n)).collect::<Vec<_>>(),
             "columns": arrow_columns(&o.out.join(&names[0]), Some(t))?,
             "derived": derived,
-            "order": "rows sorted by oid ascending; rows of one person keep source order (source blocks in extraction order: XYZ, XYZ-1, XYZ-2, ...; rows in file order)",
+            "order": "rows sorted by oid ascending; the rows of one person keep their source order. The source splits each table into block files named by the last three characters XYZ of the ORCID iD (XYZ, then XYZ-1, XYZ-2, ... in numeric order of the suffix, rows in file order); which block file held a person and the row order across persons are not kept, so the decoded table equals the source as a set of persons, each with its rows in source order",
         });
         if !t.dropped.is_empty() {
             v["dropped_columns"] = json!(t.dropped);
@@ -198,7 +203,7 @@ pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value>
         ),
         (
             "ext_url_templates",
-            "url templates (tid 1..n): mode 'V' means url = pre || value || suf, mode 'N' means url = pre || normalized || suf; templates seen at least twice among the external ids of works, fundings, peer_reviews, research_resources and affiliations, ordered by count descending then (mode, pre, suf); at most 65534",
+            "url templates (tid 1..n): mode 'V' means url = pre || value || suf, mode 'N' means url = pre || normalized || suf; a url's template is found by cutting the first occurrence of value out of the url (mode 'V') or, when value does not occur, the first occurrence of normalized (mode 'N'); the table keeps the templates used by at least two external-id elements, counted over every element of every row of works, fundings, peer_reviews, research_resources and affiliations, ordered by that count descending and then by (mode, pre, suf) in byte order; at most 65534; an element whose url has no kept template stores it in ux",
         ),
     ] {
         let file = format!("{name}.parquet");
@@ -213,20 +218,22 @@ pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value>
     }
     let containers = CONTAINERS.join(", ");
     Ok(json!({
-        "privacy": "given_names, family_name, credit_name and biography of persons are dropped; the tables person_emails, person_other_names and person_urls are not packed; source_name and assertion_origin_name are null on rows whose source_kind or assertion_origin_kind is 'orcid'. ORCID iDs, keywords, external ids and countries are kept.",
+        "privacy": "given_names, family_name, credit_name and biography of persons are dropped; the tables person_emails, person_other_names and person_urls are not packed; source_name is null on rows whose source_kind is 'orcid' and assertion_origin_name is null on rows whose assertion_origin_kind is 'orcid'. ORCID iDs, keywords, external ids and countries are kept.",
         "functions": {
             "format_ts": "a timestamp[ms, UTC] written as YYYY-MM-DDTHH:MM:SS.mmmZ with exactly three fraction digits (UTC)",
-            "nk": "normalized from nk: 0 null; 1 value; 2 value with A-Z mapped to a-z; 3 nx; 4 'arXiv:' + value; 5 value without its leading 'PMC'; 6 value[0:4] + '-' + value[4:8] (code points); 7 value with every '-' removed; 8 value stripped of leading and trailing U+0020, U+0009, U+000A, U+000C, U+000D, then A-Z mapped to a-z; codes 1, 2, 4..8 apply to a non-null value",
+            "timestamp_string": "a well-formed timestamp string is exactly the format_ts output of some timestamp: 24 characters YYYY-MM-DDTHH:MM:SS.mmmZ naming a valid UTC date and time, so that parsing it and writing it back with format_ts gives the same string; such a source value is stored as a timestamp, every other non-null source value is kept literally in the column's _x column; base_ms(s) is the epoch milliseconds of s when s is a well-formed timestamp string and 0 when s is null or not well-formed",
+            "nk": "normalized from nk: 0 null; 1 value; 2 value with A-Z mapped to a-z; 3 nx; 4 'arXiv:' + value; 5 value without its leading 'PMC'; 6 value[0:4] + '-' + value[4:8] (code points); 7 value with every '-' removed; 8 value stripped of leading and trailing U+0020, U+0009, U+000A, U+000C, U+000D, then A-Z mapped to a-z; codes 1, 2, 4..8 apply to a non-null value; nk is never null, and code 5 is stored only for a value that starts with 'PMC'",
         },
+        "decoding": "a decoded table has the columns named on the left of the rules plus every stored column without a rule, which is kept as it is; timestamps decode to strings (format_ts or the literal _x value); the source's column order and nullability flags are not part of the release",
         "external_id_element": {
             "fields": "type, value, nk, nx, tr_x, ec, em_x, et_x, ut, ux, rel, xn",
-            "decode": "type = type; value = value; normalized = nk rule; normalized_transient = null if xn & 1 else tr_x if non-null else (true if normalized is non-null else null); normalized_error_code = ec; normalized_error_message = null if xn & 2 else em_x if non-null else ('Cannot normalize identifier value ' + type + ':' + value when ec, type and value are non-null, else null); normalized_error_transient = null if xn & 4 else et_x if non-null else (true if ec is non-null else null); url = null if ut = 0, ux if ut = 65535, else pre + (value if mode 'V' else normalized) + suf of ext_url_templates row tid = ut; relationship = rel; xn null means 0",
+            "decode": "type = type; value = value; normalized = nk rule; normalized_transient = null if xn & 1 else tr_x if non-null else (true if normalized is non-null else null); normalized_error_code = ec; normalized_error_message = null if xn & 2 else em_x if non-null else ('Cannot normalize identifier value ' + type + ':' + value when ec, type and value are non-null, else null); normalized_error_transient = null if xn & 4 else et_x if non-null else (true if ec is non-null else null); url = null if ut = 0, ux if ut = 65535, else pre + part + suf of ext_url_templates row tid = ut, where part is value for mode 'V' and normalized for mode 'N' (url is null when that part is null); relationship = rel; xn null means 0",
         },
         "group_members": "members of a groups row (orcid, section, group, subgroup), in package row order: section 'work' -> works rows with that orcid and group; 'funding' -> fundings; 'research-resource' -> research_resources; distinction, education, employment, invited-position, membership, qualification, service -> affiliations rows with that section and group; 'peer-review' with null subgroup -> peer_reviews rows with that orcid and group, each standing for the single element {type: 'peer-review', value: review_group_id, all other fields null}; 'peer-review' with subgroup s -> peer_reviews rows with that orcid, group and subgroup s and their external_ids",
         "containers": format!("the source table containers is not stored: each person has the rows (orcid, container, path, last_modified) for container in [{containers}] unless containers_x is non-null; path = '/' + orcid + '/' + ('address' for addresses, 'email' for emails, else container); last_modified comes from lm_emails, lm_other_names and lm_researcher_urls for emails, other-names and researcher-urls, and otherwise is the greatest (string order) non-null last_modified among the person's rows of the member table: addresses person_addresses, external-identifiers person_external_ids, keywords person_keywords, fundings fundings, peer-reviews peer_reviews, research-resources research_resources, works works, and affiliations with section distinction, education, employment, invited-position, membership, qualification, service for distinctions, educations, employments, invited-positions, memberships, qualifications, services; null when there is none"),
         "layout": format!("one file per table except {} split into {SHARDS} shards by shard(oid); packing used {BUCKETS} oid ranges internally, which leave no trace in the files", o.sharded.join(", ")),
         "tables": tjson,
         "dictionaries": djson,
-        "copied": COPIED.iter().map(|f| json!({"file": size(f), "rule": "the extraction output's bytes; in a JSON file each data root at the start of a string is written as its directory name"})).collect::<Vec<_>>(),
+        "copied": COPIED.iter().map(|f| json!({"file": size(f), "rule": format!("the extraction output's bytes; in a JSON file {}", crate::pack::portable_rule(&o.roots))})).collect::<Vec<_>>(),
     }))
 }

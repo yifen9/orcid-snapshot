@@ -166,6 +166,18 @@ pub fn portable(raw: &[u8], roots: &[PathBuf]) -> Vec<u8> {
     out
 }
 
+pub fn portable_rule(roots: &[PathBuf]) -> String {
+    let names: Vec<String> = roots
+        .iter()
+        .filter_map(|r| r.file_name())
+        .map(|n| format!("'{}'", n.to_string_lossy()))
+        .collect();
+    format!(
+        "a string that starts with the absolute path of one of the build machine's data directories ({}) has that path replaced by the directory's name, so it reads as a path relative to the place that holds those directories; no other byte differs from the source file, and the absolute paths are not part of the release",
+        names.join(", ")
+    )
+}
+
 pub fn local(raw: &[u8], roots: &[PathBuf]) -> bool {
     let home = std::env::var_os("HOME").map(|h| h.into_encoded_bytes());
     let named = roots
@@ -304,12 +316,12 @@ fn schema(r: &Run) -> Result<()> {
             "release": r.release,
             "tool": format!("orcid-snapshot package {}", env!("GIT_REV")),
             "sample": if r.sample {
-                json!(format!("persons whose ORCID code c has splitmix64(c) >> {} = 0 (1 in {}), with every row keyed by them; in the extraction part the dictionaries and url templates are built from the sample and the copied files describe the whole extraction; in the alignment part role_forms, role_membership, role_clusters, the models, work_topics and the union summary are whole", 64 - SAMPLE_BITS, 1u64 << SAMPLE_BITS))
+                json!(format!("persons whose ORCID code c has splitmix64(c) >> {} = 0 (1 in {}), with every row keyed by them; in the extraction part the dictionaries and url templates are built from the sample and the copied files describe the whole extraction; in the alignment part role_forms, role_form_values, role_membership, role_clusters, the models, work_topics and the union summary are whole, while ror, role_bin_vectors and union_works hold only what the sampled persons use", 64 - SAMPLE_BITS, 1u64 << SAMPLE_BITS))
             } else {
                 Value::Null
             },
             "functions": {
-                "decode_orcid": "an ORCID iD dddd-dddd-dddd-dddc is stored as the u64 code (the first 15 digits read as one decimal number) * 16 + c, with check character X as 10; for a code c: d = c // 16 written as 15 decimal digits with leading zeros, k = c % 16; orcid = d[0:4] + '-' + d[4:8] + '-' + d[8:12] + '-' + d[12:15] + ('X' if k == 10 else str(k))",
+                "decode_orcid": "an ORCID iD dddd-dddd-dddd-dddC is stored as the u64 code = D * 16 + k, where D is the first 15 digits read as one decimal number and k is the check character (0 to 9, X as 10); ORCID code, oid and every stored orcid column mean this number; to decode a code: D = code // 16 written as 15 decimal digits with leading zeros, k = code % 16, orcid = D[0:4] + '-' + D[4:8] + '-' + D[8:12] + '-' + D[12:15] + ('X' if k == 10 else str(k))",
                 "splitmix64": "z = x + 0x9E3779B97F4A7C15; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31), all modulo 2^64",
                 "shard": format!("shard(code) = splitmix64(code) & {}", SHARDS - 1),
                 "round14": "every floating-point column of the alignment part is rounded to nearest, ties to even, at 14 explicit mantissa bits and stored as float32: with b the float64 bits of the source value, b' = (b + 2^37 - 1 + ((b >> 38) & 1)) & ~(2^38 - 1), stored value float32(float64 from bits b'); zero stays zero, |stored - source| <= 2^-15 |source| for every value of magnitude at least 2^-135; the extraction part has no floating-point columns",

@@ -271,7 +271,7 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
         if !dst.exists() {
             copy_zstd(o, &o.align.join(&name), &dst, 19)?;
         }
-        models.push(json!({"file": format!("{name}.zst"), "source": format!("align/{name}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": "zstd decompression gives the source bytes with each data root at the start of a string written as its directory name"}));
+        models.push(json!({"file": format!("{name}.zst"), "source": format!("align/{name}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": format!("zstd decompression gives the source bytes, except that {}", crate::pack::portable_rule(&o.roots))}));
     }
     Ok(json!([
         doc("role_forms", "align/role_forms.parquet (form columns)", &[written(&fpath)?], &fc, BIG,
