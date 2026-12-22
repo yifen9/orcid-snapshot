@@ -6,6 +6,8 @@ default:
 lint:
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
+    ruff check decode jobs
+    ruff format --check decode jobs
 
 test:
     cargo test --locked
