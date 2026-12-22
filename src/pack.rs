@@ -3,7 +3,7 @@ use crate::{pack_aln, pack_ext};
 use anyhow::{Context, Result, bail};
 use arrow_schema::Schema;
 use parquet::arrow::ArrowSchemaConverter;
-use parquet::basic::{Compression, Encoding, ZstdLevel};
+use parquet::basic::{Compression, Encoding, Type, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -114,6 +114,9 @@ pub fn properties(
     for leaf in descr.columns() {
         let path = leaf.path().clone();
         let (enc, level) = spec(&path.parts()[0])?;
+        if enc == Enc::Bss && !matches!(leaf.physical_type(), Type::FLOAT | Type::DOUBLE) {
+            bail!("BYTE_STREAM_SPLIT is kept to floating-point columns, not {path}");
+        }
         b = b.set_column_compression(path.clone(), Compression::ZSTD(ZstdLevel::try_new(level)?));
         b = match enc {
             Enc::Dict => b.set_column_dictionary_enabled(path, true),
@@ -326,7 +329,7 @@ fn schema(r: &Run) -> Result<()> {
                 "shard": format!("shard(code) = splitmix64(code) & {}", SHARDS - 1),
                 "round14": "every floating-point column of the alignment part is rounded to nearest, ties to even, at 14 explicit mantissa bits and stored as float32: with b the float64 bits of the source value, b' = (b + 2^37 - 1 + ((b >> 38) & 1)) & ~(2^38 - 1), stored value float32(float64 from bits b'); zero stays zero, |stored - source| <= 2^-15 |source| for every value of magnitude at least 2^-135; the extraction part has no floating-point columns",
             },
-            "layout": "every parquet file: zstd level and encoding per column as listed, dictionary encoding only where listed (falling back to PLAIN past a 64 MiB dictionary page), row groups and data pages of up to 2^24 rows unless a table lists other limits, data pages up to 64 MiB unless listed, no statistics, no offset index, no Arrow schema metadata",
+            "layout": "every parquet file: zstd level and encoding per column as listed, dictionary encoding only where listed (falling back to PLAIN past a 64 MiB dictionary page), row groups and data pages of up to 2^24 rows unless a table lists other limits, data pages up to 64 MiB unless listed, no statistics, no offset index, no Arrow schema metadata; BYTE_STREAM_SPLIT is used on floating-point columns only, since some readers do not accept it on integers",
             "extraction": pack_ext::fragment(&r.ext())?,
             "alignment": pack_aln::fragment(&r.aln(Vec::new()))?,
             "files": files.iter().map(|(f, b)| json!({"file": f, "bytes": b})).collect::<Vec<_>>(),

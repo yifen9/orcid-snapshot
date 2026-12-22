@@ -700,7 +700,7 @@ fn the_writer_accepts_every_encoding_it_is_given() {
     let b = cols.batch().expect("batch");
     let specs = [
         ("a", "T22"),
-        ("b", "B19"),
+        ("b", "P22"),
         ("c", "R19"),
         ("d", "A22"),
         ("e", "L19"),

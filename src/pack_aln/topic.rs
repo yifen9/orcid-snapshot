@@ -243,7 +243,7 @@ pub fn load_tcands(o: &Options, s: usize) -> Result<Tcands> {
 
 fn topic_m_cols() -> Vec<Col> {
     let mut v = vec![
-        col("fold", DataType::UInt8, Enc::Bss, 22, "as in the source"),
+        col("fold", DataType::UInt8, Enc::Delta, 22, "as in the source"),
         col(
             "holdout",
             DataType::Boolean,
@@ -254,14 +254,14 @@ fn topic_m_cols() -> Vec<Col> {
         col(
             "window_start",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             19,
             "as in the source",
         ),
         col(
             "window_end",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             19,
             "as in the source",
         ),
@@ -272,12 +272,18 @@ fn topic_m_cols() -> Vec<Col> {
             19,
             "as in the source",
         ),
-        col("n_eff", DataType::UInt16, Enc::Bss, 19, "as in the source"),
-        col("works", DataType::UInt32, Enc::Bss, 22, "as in the source"),
+        col("n_eff", DataType::UInt16, Enc::Dict, 19, "as in the source"),
+        col(
+            "works",
+            DataType::UInt32,
+            Enc::Plain,
+            22,
+            "as in the source",
+        ),
         col(
             "evidence",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             19,
             "as in the source",
         ),
@@ -305,11 +311,11 @@ fn topic_m_cols() -> Vec<Col> {
 
 fn topic_c_cols() -> Vec<Col> {
     vec![
-        col("rank", DataType::UInt8, Enc::Bss, 19, "as in the source"),
+        col("rank", DataType::UInt8, Enc::Dict, 19, "as in the source"),
         col(
             "topic_id",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             19,
             "as in the source; null marks the remainder row that ends every mention's segment",
         ),
@@ -570,16 +576,16 @@ impl Vectors {
 fn role_m_cols() -> Vec<Col> {
     let same = "as in the source";
     vec![
-        col("role_id", DataType::UInt32, Enc::Bss, 19, same),
-        col("fold", DataType::UInt8, Enc::Bss, 22, same),
+        col("role_id", DataType::UInt32, Enc::Plain, 19, same),
+        col("fold", DataType::UInt8, Enc::Delta, 22, same),
         col("holdout", DataType::Boolean, Enc::Dict, 19, same),
-        col("start_year", DataType::UInt16, Enc::Bss, 19, same),
-        col("end_year", DataType::UInt16, Enc::Bss, 19, same),
-        col("first_year", DataType::UInt16, Enc::Bss, 19, same),
+        col("start_year", DataType::UInt16, Enc::Plain, 19, same),
+        col("end_year", DataType::UInt16, Enc::Plain, 19, same),
+        col("first_year", DataType::UInt16, Enc::Plain, 19, same),
         col("censored", DataType::Boolean, Enc::Dict, 19, same),
-        col("active_years", DataType::UInt16, Enc::Bss, 19, same),
+        col("active_years", DataType::UInt16, Enc::Dict, 19, same),
         col("career_age", DataType::Int32, Enc::Plain, 19, same),
-        col("multi_author_works", DataType::UInt32, Enc::Bss, 22, same),
+        col("multi_author_works", DataType::UInt32, Enc::Plain, 22, same),
         col("education_gap", DataType::Int32, Enc::Plain, 19, same),
         col(
             "first_author_share",
@@ -610,14 +616,14 @@ fn cell_cols() -> Vec<Col> {
         col(
             "measured_bin",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Dict,
             22,
             "null when the cell is not measured (measured false); else the bin whose p is 1",
         ),
         col(
             "vector",
             DataType::UInt32,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "row index into role_bin_vectors: p_internal[bin] = p<bin> of that row",
         ),

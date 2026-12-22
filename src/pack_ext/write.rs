@@ -37,7 +37,6 @@ pub fn spec(name: &str, code: &str) -> Spec {
     let enc = match e {
         "D" => Enc::Dict,
         "P" => Enc::Plain,
-        "B" => Enc::Bss,
         "T" => Enc::Delta,
         "L" => Enc::DeltaLen,
         "A" => Enc::DeltaBytes,

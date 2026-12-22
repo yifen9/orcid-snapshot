@@ -569,7 +569,7 @@ fn org_m_cols() -> Vec<Col> {
             22,
             "ORCID code, see conventions.orcid_code",
         ),
-        col("put_code", DataType::UInt64, Enc::Bss, 22, SAME),
+        col("put_code", DataType::UInt64, Enc::Plain, 22, SAME),
         col("host_index", DataType::UInt16, Enc::Plain, 22, SAME),
         col(
             "table",
@@ -581,7 +581,7 @@ fn org_m_cols() -> Vec<Col> {
         col(
             "section",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Dict,
             19,
             "index into conventions.sections",
         ),
@@ -589,7 +589,7 @@ fn org_m_cols() -> Vec<Col> {
         col("country", s.clone(), Enc::Dict, 19, SAME),
         col("city_norm", s.clone(), Enc::Dict, 19, SAME),
         col("region_norm", s.clone(), Enc::Dict, 19, SAME),
-        col("text_org_id", DataType::UInt32, Enc::Bss, 22, SAME),
+        col("text_org_id", DataType::UInt32, Enc::Plain, 22, SAME),
         col("disambiguated_id", s.clone(), Enc::Dict, 19, SAME),
         col("disambiguation_source", s.clone(), Enc::Dict, 19, SAME),
         col("own_status", s, Enc::Dict, 19, SAME),
@@ -610,23 +610,23 @@ fn org_m_cols() -> Vec<Col> {
         ),
         col("own_trust", DataType::Float32, Enc::Plain, 22, R),
         col("own_trust_internal", DataType::Float32, Enc::Plain, 22, R),
-        col("window_start", DataType::UInt16, Enc::Bss, 22, SAME),
-        col("window_end", DataType::UInt16, Enc::Bss, 22, SAME),
+        col("window_start", DataType::UInt16, Enc::Plain, 22, SAME),
+        col("window_end", DataType::UInt16, Enc::Plain, 22, SAME),
         col("undated", DataType::Boolean, Enc::Dict, 19, SAME),
-        col("fold", DataType::UInt8, Enc::Bss, 22, SAME),
+        col("fold", DataType::UInt8, Enc::Delta, 22, SAME),
         col("holdout", DataType::Boolean, Enc::Dict, 22, SAME),
         col("calibration", DataType::Boolean, Enc::Dict, 22, SAME),
         col(
             "n_candidates",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "source candidate count, before the drop",
         ),
         col(
             "n_kept",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Dict,
             22,
             "new: number of this mention's rows in org_candidates",
         ),
@@ -642,7 +642,7 @@ fn org_m_cols() -> Vec<Col> {
     v.extend(dist_cols(19));
     v.extend([
         col("form_labelled", DataType::Float32, Enc::Dict, 19, R),
-        col("oa_active_years", DataType::UInt8, Enc::Bss, 22, SAME),
+        col("oa_active_years", DataType::UInt8, Enc::Dict, 22, SAME),
         col("evidence", DataType::UInt16, Enc::Dict, 19, SAME),
         col(
             "has_place",
@@ -661,7 +661,7 @@ fn org_c_cols() -> Vec<Col> {
         col(
             "rank",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "source rank; ranks of dropped rows are absent",
         ),
@@ -679,7 +679,7 @@ fn org_c_cols() -> Vec<Col> {
         col(
             "name_kind",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Dict,
             22,
             "index into conventions.name_kinds",
         ),
@@ -909,20 +909,20 @@ fn place_m_cols() -> Vec<Col> {
         col("own_reliability_internal", f.clone(), Enc::Plain, 22, R),
         col("own_trust", f.clone(), Enc::Plain, 22, R),
         col("own_trust_internal", f.clone(), Enc::Plain, 22, R),
-        col("fold", DataType::UInt8, Enc::Bss, 22, SAME),
+        col("fold", DataType::UInt8, Enc::Delta, 22, SAME),
         col("holdout", DataType::Boolean, Enc::Dict, 22, SAME),
         col("calibration", DataType::Boolean, Enc::Dict, 19, SAME),
         col(
             "n_candidates",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "source candidate count, before the drop",
         ),
         col(
             "n_kept",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "new: number of this mention's rows in place_candidates",
         ),
@@ -930,7 +930,7 @@ fn place_m_cols() -> Vec<Col> {
         col("p_top", f, Enc::Plain, 22, R),
     ];
     v.extend(dist_cols(22));
-    v.push(col("evidence", DataType::UInt16, Enc::Bss, 22, SAME));
+    v.push(col("evidence", DataType::UInt16, Enc::Plain, 22, SAME));
     v
 }
 
@@ -940,7 +940,7 @@ fn place_c_cols() -> Vec<Col> {
         col(
             "rank",
             DataType::UInt8,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "source rank; ranks of dropped rows are absent",
         ),
@@ -949,7 +949,7 @@ fn place_c_cols() -> Vec<Col> {
     v.extend(cand_p_cols());
     v.extend([
         col("own", DataType::Boolean, Enc::Dict, 22, SAME),
-        col("name_flags", DataType::UInt8, Enc::Bss, 22, SAME),
+        col("name_flags", DataType::UInt8, Enc::Dict, 22, SAME),
         col("named", DataType::Boolean, Enc::Dict, 22, SAME),
         col("org_agreement", f.clone(), Enc::Plain, 22, R),
         col(

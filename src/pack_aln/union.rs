@@ -321,16 +321,16 @@ fn pwu_cols() -> Vec<Col> {
             19,
             "ORCID code, see conventions.orcid_code",
         ),
-        col("year", DataType::UInt16, Enc::Bss, 19, same),
+        col("year", DataType::UInt16, Enc::Plain, 19, same),
         col(
             "work",
             DataType::UInt32,
-            Enc::Bss,
+            Enc::Delta,
             19,
             "row index into union_works.parquet; work_id, work_type and n_authors are that row's",
         ),
-        col("rank", DataType::UInt16, Enc::Bss, 19, same),
-        col("position", DataType::UInt8, Enc::Bss, 19, same),
+        col("rank", DataType::UInt16, Enc::Plain, 19, same),
+        col("position", DataType::UInt8, Enc::Dict, 19, same),
         col("openalex", DataType::Boolean, Enc::Dict, 19, same),
         col("orcid_doi", DataType::Boolean, Enc::Dict, 19, same),
     ]
@@ -355,7 +355,7 @@ fn works_cols() -> Vec<Col> {
         col(
             "n_authors",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "constant per work in the source",
         ),
@@ -365,12 +365,18 @@ fn works_cols() -> Vec<Col> {
 fn years_cols() -> Vec<Col> {
     let same = "as in the source";
     vec![
-        col("works", DataType::UInt32, Enc::Bss, 22, same),
-        col("single_author_works", DataType::UInt32, Enc::Bss, 22, same),
-        col("first_author_works", DataType::UInt32, Enc::Bss, 22, same),
-        col("last_author_works", DataType::UInt32, Enc::Bss, 22, same),
-        col("attributed_works", DataType::UInt32, Enc::Bss, 22, same),
-        col("topic_works", DataType::UInt32, Enc::Bss, 19, same),
+        col("works", DataType::UInt32, Enc::Dict, 22, same),
+        col(
+            "single_author_works",
+            DataType::UInt32,
+            Enc::Plain,
+            22,
+            same,
+        ),
+        col("first_author_works", DataType::UInt32, Enc::Dict, 22, same),
+        col("last_author_works", DataType::UInt32, Enc::Plain, 22, same),
+        col("attributed_works", DataType::UInt32, Enc::Dict, 22, same),
+        col("topic_works", DataType::UInt32, Enc::Dict, 19, same),
         col("share_sum", DataType::Float32, Enc::Plain, 22, "rounded"),
         col(
             "topic_share_sum",
@@ -382,7 +388,7 @@ fn years_cols() -> Vec<Col> {
         col(
             "n_topics",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "new: number of person_year_topics rows of this person-year",
         ),
@@ -394,7 +400,7 @@ fn pyt_cols() -> Vec<Col> {
         col(
             "topic_id",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             22,
             "as in the source",
         ),
@@ -407,7 +413,7 @@ fn first_cols() -> Vec<Col> {
         col(
             "first_year",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Dict,
             19,
             "as in the source",
         ),
@@ -433,11 +439,17 @@ fn wt_cols() -> Vec<Col> {
         col(
             "topic_id",
             DataType::UInt16,
-            Enc::Bss,
+            Enc::Plain,
             19,
             "as in the source",
         ),
-        col("count", DataType::UInt32, Enc::Bss, 19, "as in the source"),
+        col(
+            "count",
+            DataType::UInt32,
+            Enc::Plain,
+            19,
+            "as in the source",
+        ),
         col(
             "total",
             DataType::UInt32,

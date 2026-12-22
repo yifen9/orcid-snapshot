@@ -350,7 +350,7 @@ fn a_sink_writes_every_encoding_across_row_groups_and_reads_back_equal() {
     let path = dir.path().join("t.parquet");
     let cols = vec![
         col("a", DataType::UInt64, Enc::Delta, 19, ""),
-        col("b", DataType::UInt8, Enc::Bss, 22, ""),
+        col("b", DataType::UInt8, Enc::Delta, 22, ""),
         col("c", DataType::Float32, Enc::Bss, 22, ""),
         col("d", DataType::Float32, Enc::Plain, 19, ""),
         col("e", DataType::Utf8, Enc::Dict, 19, ""),
@@ -569,7 +569,7 @@ fn a_rerun_skips_finished_shards_and_assembles_one_file_with_shard_aligned_row_g
     };
     let single = Table::new(
         "single",
-        vec![col("x", DataType::UInt32, Enc::Bss, 19, "")],
+        vec![col("x", DataType::UInt32, Enc::Plain, 19, "")],
         layout,
         false,
     );

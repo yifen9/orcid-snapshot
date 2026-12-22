@@ -108,7 +108,7 @@ fn form_cols() -> Vec<Col> {
         col(
             "labelled",
             DataType::UInt32,
-            Enc::Bss,
+            Enc::Delta,
             19,
             "as in the source",
         ),
@@ -117,7 +117,7 @@ fn form_cols() -> Vec<Col> {
 
 fn value_cols() -> Vec<Col> {
     vec![
-        col("count", DataType::UInt32, Enc::Bss, 19, "as in the source"),
+        col("count", DataType::UInt32, Enc::Dict, 19, "as in the source"),
         col("p", DataType::Float32, Enc::Bss, 19, "rounded"),
     ]
 }
