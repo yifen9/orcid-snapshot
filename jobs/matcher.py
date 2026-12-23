@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -56,6 +57,7 @@ CHOOSER_TASK = 1 << 8
 STUDENT_BATCH = 1 << 9
 LOADERS = 1
 ATTEMPTS = 8
+UPLOAD = 1 << 10
 WORK = Path("/tmp/matcher")
 STATE = {}
 
@@ -235,29 +237,60 @@ def table(ids, pools, js, scores):
     )
 
 
-def upload(api, args, j, data, clock):
-    prefix = key(args.run, args.step, j)
-    path = WORK / "out" / f"{j}.parquet"
-    pq.write_table(data, path, compression="zstd")
-    meta = WORK / "out" / f"{j}.json"
-    meta.write_text(json.dumps({**STATE["meta"], **clock}, indent=1) + "\n")
-    for attempt in range(ATTEMPTS):
+class Uploads:
+    def __init__(self, api, args):
+        self.api, self.args = api, args
+        self.pending = []
+        self.lock = threading.Lock()
+        self.thread = ThreadPoolExecutor(1)
+        self.sent = []
+        self.last = time.time()
+
+    def add(self, j, data, clock):
+        pq.write_table(data, WORK / "out" / f"{j}.parquet", compression="zstd")
+        meta = json.dumps({**STATE["meta"], **clock}, indent=1)
+        (WORK / "out" / f"{j}.json").write_text(meta + "\n")
+        with self.lock:
+            self.pending.append(j)
+        if time.time() - self.last >= UPLOAD:
+            self.last = time.time()
+            self.sent.append(self.thread.submit(self.commit))
+
+    def commit(self):
+        with self.lock:
+            batch, self.pending = self.pending, []
+        if not batch:
+            return True
         try:
-            api.create_commit(
-                repo_id=args.repo,
+            self.api.create_commit(
+                repo_id=self.args.repo,
                 repo_type="dataset",
                 operations=[
-                    CommitOperationAdd(f"{prefix}.json", str(meta)),
-                    CommitOperationAdd(f"{prefix}.parquet", str(path)),
+                    CommitOperationAdd(
+                        f"{key(self.args.run, self.args.step, j)}{suffix}",
+                        str(WORK / "out" / f"{j}{suffix}"),
+                    )
+                    for j in batch
+                    for suffix in (".json", ".parquet")
                 ],
-                commit_message=f"{args.run} {args.step} {j * PART:08d}",
+                commit_message=f"{self.args.run} {self.args.step} parts {batch}",
             )
-            log(f"uploaded {prefix}")
-            return
         except OSError as e:
-            log(f"upload {prefix} failed: {e}")
-            time.sleep(2**attempt)
-    raise RuntimeError(f"could not upload {prefix}")
+            log(f"commit of parts {batch} failed: {e}")
+            with self.lock:
+                self.pending = batch + self.pending
+            return False
+        log(f"uploaded parts {batch}")
+        return True
+
+    def close(self):
+        for future in self.sent:
+            future.result()
+        for attempt in range(ATTEMPTS):
+            if self.commit():
+                return
+            time.sleep(min(2 ** (attempt + 4), UPLOAD))
+        raise RuntimeError(f"could not upload parts {self.pending}")
 
 
 def setup():
@@ -278,8 +311,7 @@ def lex_step(api, args, ids, texts, todo, span):
     gc.freeze()
     pool = multiprocessing.get_context("fork").Pool(cpus())
     log(f"matcher {COMMIT} installed, cards loaded, {cpus()} workers")
-    uploads = ThreadPoolExecutor(1)
-    sent = []
+    uploads = Uploads(api, args)
     for j in todo:
         start = time.time()
         rows = span(j)
@@ -300,10 +332,9 @@ def lex_step(api, args, ids, texts, todo, span):
                 ),
             }
         )
-        sent.append(uploads.submit(upload, api, args, j, data, clock))
+        uploads.add(j, data, clock)
         log(f"part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
-    for future in sent:
-        future.result()
+    uploads.close()
     pool.close()
     pool.join()
 
@@ -375,8 +406,7 @@ def score_step(api, args, ids, texts, todo, span, present):
         )
 
     lex = {j: submit_lex(j) for j in todo[:2]}
-    uploads = ThreadPoolExecutor(1)
-    sent = []
+    uploads = Uploads(api, args)
     pending = None
 
     def finish(state):
@@ -390,7 +420,7 @@ def score_step(api, args, ids, texts, todo, span, present):
         clock["finished_at"] = time.time() - STATE["t0"]
         rows = span(j)
         data = table(ids[rows.start : rows.stop], pools, js, scores)
-        sent.append(uploads.submit(upload, api, args, j, data, clock))
+        uploads.add(j, data, clock)
         log(f"part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
 
     for n, j in enumerate(todo):
@@ -410,8 +440,7 @@ def score_step(api, args, ids, texts, todo, span, present):
             finish(pending)
         pending = (j, pools, js, decided, clock)
     finish(pending)
-    for future in sent:
-        future.result()
+    uploads.close()
     pool.close()
     pool.join()
 

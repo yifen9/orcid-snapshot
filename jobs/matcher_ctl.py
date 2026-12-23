@@ -226,7 +226,7 @@ def main():
     p = commands.add_parser("status")
     p.add_argument("--run", required=True)
     p = commands.add_parser("fetch")
-    p.add_argument("--run", default="full")
+    p.add_argument("--run", required=True)
     args = parser.parse_args()
     repo = Repo(args.config)
     action = {"upload": upload, "submit": submit, "status": status, "fetch": fetch}
