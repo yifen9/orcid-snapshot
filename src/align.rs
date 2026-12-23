@@ -1,8 +1,8 @@
 use crate::fit::{
-    self, Built, Inputs, Pass, Units, decoy_labels, exclusion_counts, metric_keys, near_label,
-    source_name, statistic,
+    self, Built, Trusted, decoy_labels, exclusion_counts, metric_keys, near_label, source_name,
+    statistic,
 };
-use crate::io::{Log, write_json};
+use crate::io::{Log, sha256, write_json};
 use crate::logit::Groups;
 use crate::matcher::Index;
 use crate::mention::{
@@ -30,7 +30,7 @@ pub const TOP_COUNTRIES: usize = 32;
 const WRITE: usize = 1 << 20;
 const SHARDS: usize = 1 << 4;
 const NO_ROW: u32 = u32::MAX;
-const PROVENANCE: [&str; 12] = [
+const PROVENANCE: [&str; 13] = [
     "repo_commit",
     "model_pt_sha256",
     "base_model",
@@ -43,6 +43,7 @@ const PROVENANCE: [&str; 12] = [
     "revision",
     "input",
     "run",
+    "texts_sha256",
 ];
 
 pub struct Options {
@@ -191,16 +192,21 @@ fn read_shard(path: &Path, ror: &Ror) -> Result<Shard> {
                 bail!("text {} has lists of unequal length", id.value(r));
             }
             let pool: Vec<Inst> = span
-                .map(|k| Inst {
-                    targets: if rors.is_valid(k) {
-                        ror.resolve(SOURCES[0], rors.value(k)).targets
-                    } else {
-                        Vec::new()
-                    },
-                    score: scores.value(k),
-                    student: students.value(k),
+                .map(|k| {
+                    if scores.is_null(k) || !scores.value(k).is_finite() {
+                        bail!("text {} has a score that is not a number", id.value(r));
+                    }
+                    Ok(Inst {
+                        targets: if rors.is_valid(k) {
+                            ror.resolve(SOURCES[0], rors.value(k)).targets
+                        } else {
+                            Vec::new()
+                        },
+                        score: scores.value(k),
+                        student: students.value(k),
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let (opts, none) = odds(&pool);
             out.push((id.value(r), opts, none));
         }
@@ -274,24 +280,11 @@ impl Org<'_> {
             Built {
                 opts: opts.iter().map(|o| o.ror).collect(),
                 head: (),
-                rows: vec![(); opts.len() + 2],
+                rows: Vec::new(),
                 truncated: false,
             },
             p,
         )
-    }
-}
-
-impl Pass for Org<'_> {
-    type Head = ();
-    type Row = ();
-
-    fn mentions(&self) -> &Mentions {
-        self.mentions
-    }
-
-    fn active(&self, _i: usize) -> bool {
-        true
     }
 
     fn label(&self, i: usize) -> Vec<(u32, f64)> {
@@ -300,34 +293,17 @@ impl Pass for Org<'_> {
         t.iter().map(|&r| (r, share)).collect()
     }
 
-    fn keys(&self) -> usize {
-        0
-    }
-
-    fn key(&self, _a: usize, _i: usize) -> u32 {
-        0
-    }
-
-    fn key_count(&self, _a: usize) -> usize {
-        0
-    }
-
-    fn build(&self, i: usize, _v: usize, _inputs: Inputs) -> Built<(), ()> {
-        self.built(i).0
-    }
-
-    fn width(&self, _v: usize) -> usize {
-        0
-    }
-
-    fn expand(&self, _v: usize, _head: &(), _row: &(), _out: &mut [f32]) {}
-
-    fn inputs(&self, _v: usize) -> Vec<String> {
-        Vec::new()
+    pub fn trusted(&self) -> Trusted {
+        let rows = &self.mentions.rows;
+        let labelled: Vec<bool> = rows
+            .par_iter()
+            .map(|m| !self.mentions.label(m).is_empty())
+            .collect();
+        fit::trusted(rows, &labelled)
     }
 }
 
-pub fn fit_trust(org: &Org, u: &Units, meta: &[(u8, u32)]) -> (Trust, Vec<f64>) {
+pub fn fit_trust(org: &Org, u: &Trusted, meta: &[(u8, u32)]) -> (Trust, Vec<f64>) {
     let rows = &org.mentions.rows;
     let start: Vec<(u32, u8, f64)> = u
         .pool
@@ -349,7 +325,7 @@ pub fn fit_trust(org: &Org, u: &Units, meta: &[(u8, u32)]) -> (Trust, Vec<f64>) 
         })
         .collect();
     let first = trust::start(&start, meta, meta.len(), SOURCES.len());
-    let decoys = decoy_labels(org, &u.pool);
+    let decoys = decoy_labels(rows, &u.pool, |i| org.label(i));
     let cells: Vec<(Item, u16, Option<u16>)> = u
         .pool
         .par_iter()
@@ -780,6 +756,14 @@ pub fn run(o: &Options) -> Result<()> {
     ));
     lap("load_mentions", &mut t);
     let (scores, matcher) = load_scores(&o.scores, &ror, texts)?;
+    let digest = sha256(&o.texts)?;
+    if matcher["texts_sha256"] != digest.as_str() {
+        bail!(
+            "the scores come from texts with sha256 {}, {} has {digest}",
+            matcher["texts_sha256"],
+            o.texts.display()
+        );
+    }
     let rows = score_rows(&mentions, &scores)?;
     log.line(&format!(
         "scores: {} texts, {} options",
@@ -793,11 +777,11 @@ pub fn run(o: &Options) -> Result<()> {
         rows: &rows,
     };
     let meta = fit::own_meta(&mentions);
-    let u = fit::units(&org);
+    let u = org.trusted();
     log.line(&format!(
         "labelled mentions {}, units {}; trust pool {} capped {}; held out {}",
         u.labelled_mentions,
-        u.units,
+        u.reps.len(),
         u.rho_pool,
         u.pool.len(),
         u.held.len(),
@@ -891,7 +875,7 @@ pub fn run(o: &Options) -> Result<()> {
                 "score_rows": scores.rows(),
                 "score_options": scores.entries(),
                 "labelled_mentions": u.labelled_mentions,
-                "units": u.units,
+                "units": u.reps.len(),
                 "trust_pool": u.rho_pool,
                 "trust_pool_capped": u.pool.len(),
                 "held_out": u.held.len(),
@@ -1228,6 +1212,53 @@ mod tests {
         assert_eq!(student.null_count(), 1);
     }
 
+    #[test]
+    fn an_own_identifier_that_maps_to_no_ror_record_gives_no_trust_the_text_distribution_and_null_masked_columns()
+     {
+        let pools = vec![vec![inst(vec![2], 1.0), inst(vec![3], -1.0)]];
+        let mut t = toy(vec![mention(1, own_of(RECORDS), 0)], &pools);
+        t.ms.owns.push(t.ror.resolve(SOURCES[0], "0zzzzzz99"));
+        let rows = score_rows(&t.ms, &t.scores).unwrap();
+        let org = Org {
+            mentions: &t.ms,
+            scores: &t.scores,
+            rows: &rows,
+        };
+        let out = infer(&org, &fixed(0.75), 0);
+        let (opts, none) = t.scores.of(0);
+        assert_eq!((out.labelled, out.w, out.none), (false, 0.0, none));
+        assert_eq!(out.cands.len(), opts.len());
+        for c in &out.cands {
+            let o = opts.iter().find(|o| o.ror == c.ror).unwrap();
+            assert_eq!((c.p, c.masked, c.own), (o.p, o.p, false));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mp = dir.path().join("m.parquet");
+        let cp = dir.path().join("c.parquet");
+        let mut mw = Writer::new(&mp);
+        let mut cw = Writer::new(&cp);
+        write_chunk(&org, &t.ror, &[(0, out)], &mut mw, &mut cw, 2026).unwrap();
+        mw.finish().unwrap();
+        cw.finish().unwrap();
+        let (m, c) = (read(&mp), read(&cp));
+        for a in [
+            "own_trust",
+            "p_none_masked",
+            "p_other_masked",
+            "p_none_masked_internal",
+            "p_other_masked_internal",
+        ] {
+            assert_eq!(m.column_by_name(a).unwrap().null_count(), 1, "{a}");
+        }
+        for a in ["p_masked", "p_masked_internal"] {
+            assert_eq!(
+                c.column_by_name(a).unwrap().null_count(),
+                c.num_rows(),
+                "{a}"
+            );
+        }
+    }
+
     fn persons(wrong: &dyn Fn(u64) -> bool) -> Toy {
         let mut pools: Vec<Vec<Inst>> = Vec::new();
         for k in 0..RECORDS as u32 {
@@ -1263,7 +1294,14 @@ mod tests {
             scores: &t.scores,
             rows: &rows,
         };
-        let u = fit::units(&org);
+        let u = org.trusted();
+        assert_eq!(u.pool.len(), RECORDS * fit::PER_ID);
+        assert_eq!(
+            u.held,
+            (0..t.ms.rows.len() as u32)
+                .filter(|&i| holdout(t.ms.rows[i as usize].orcid))
+                .collect::<Vec<_>>()
+        );
         let meta = fit::own_meta(&t.ms);
         let (trust, _) = fit_trust(&org, &u, &meta);
         trust.rho

@@ -1,5 +1,5 @@
 use crate::evidence::{decode, encode, read_all};
-use crate::io::{Log, write_json};
+use crate::io::{Log, sha256, write_json};
 use crate::logit::{Calibration, minimise};
 use crate::mention::{SECTIONS, fold, holdout, mix};
 use crate::table::{
@@ -12,11 +12,10 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array};
 use arrow_schema::{DataType, Field};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -2046,20 +2045,6 @@ fn write_out(o: Out, width: usize, mentions: &mut Writer, cands: &mut Writer) ->
         lists("fields_internal", width, o.fields_internal),
     ])?;
     Ok(())
-}
-
-fn sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", h.finalize()))
 }
 
 fn read_hide(path: &Option<PathBuf>) -> Result<HashSet<u64>> {

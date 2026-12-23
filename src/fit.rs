@@ -279,13 +279,15 @@ pub struct Units {
     pub strata_pool: Vec<usize>,
 }
 
-pub fn units<P: Pass>(pass: &P) -> Units {
-    let ms = pass.mentions();
-    let rows = &ms.rows;
-    let labelled: Vec<bool> = (0..rows.len())
-        .into_par_iter()
-        .map(|i| pass.active(i) && !pass.label(i).is_empty())
-        .collect();
+pub struct Trusted {
+    pub reps: Vec<u32>,
+    pub pool: Vec<u32>,
+    pub held: Vec<u32>,
+    pub labelled_mentions: usize,
+    pub rho_pool: usize,
+}
+
+pub fn trusted(rows: &[Mention], labelled: &[bool]) -> Trusted {
     let mut idx: Vec<u32> = (0..rows.len() as u32)
         .filter(|&i| labelled[i as usize])
         .collect();
@@ -316,16 +318,6 @@ pub fn units<P: Pass>(pass: &P) -> Units {
     }
     drop(idx);
     reps.par_sort_unstable();
-    let pick = |f: &(dyn Fn(&Mention) -> bool + Sync), salt: u64| -> (usize, Vec<u32>) {
-        let pool: Vec<(u64, u32)> = reps
-            .par_iter()
-            .filter(|&&i| f(&rows[i as usize]))
-            .map(|&i| (key_hash(&rows[i as usize], salt), i))
-            .collect();
-        (pool.len(), select(pool, SAMPLE))
-    };
-    let (train_pool, train) = pick(&|m| !excluded(m.orcid), SALT_SAMPLE);
-    let (calib_pool, calib) = pick(&|m| calibration(m.orcid), SALT_CALIB);
     let mut by_own: Vec<(u32, u64, u32)> = reps
         .par_iter()
         .filter(|&&i| !excluded(rows[i as usize].orcid))
@@ -348,6 +340,37 @@ pub fn units<P: Pass>(pass: &P) -> Units {
     }
     drop(by_own);
     pool.par_sort_unstable();
+    let held: Vec<u32> = (0..rows.len() as u32)
+        .into_par_iter()
+        .filter(|&i| labelled[i as usize] && holdout(rows[i as usize].orcid))
+        .collect();
+    Trusted {
+        reps,
+        pool,
+        held,
+        labelled_mentions,
+        rho_pool,
+    }
+}
+
+pub fn units<P: Pass>(pass: &P) -> Units {
+    let rows = &pass.mentions().rows;
+    let labelled: Vec<bool> = (0..rows.len())
+        .into_par_iter()
+        .map(|i| pass.active(i) && !pass.label(i).is_empty())
+        .collect();
+    let t = trusted(rows, &labelled);
+    let pick = |f: &(dyn Fn(&Mention) -> bool + Sync), salt: u64| -> (usize, Vec<u32>) {
+        let pool: Vec<(u64, u32)> = t
+            .reps
+            .par_iter()
+            .filter(|&&i| f(&rows[i as usize]))
+            .map(|&i| (key_hash(&rows[i as usize], salt), i))
+            .collect();
+        (pool.len(), select(pool, SAMPLE))
+    };
+    let (train_pool, train) = pick(&|m| !excluded(m.orcid), SALT_SAMPLE);
+    let (calib_pool, calib) = pick(&|m| calibration(m.orcid), SALT_CALIB);
     let mut strata = Vec::with_capacity(STRATA);
     let mut strata_pool = Vec::with_capacity(STRATA);
     for s in 0..STRATA {
@@ -362,21 +385,17 @@ pub fn units<P: Pass>(pass: &P) -> Units {
         strata_pool.push(list.len());
         strata.push(select(list, STRATUM));
     }
-    let held: Vec<u32> = (0..rows.len() as u32)
-        .into_par_iter()
-        .filter(|&i| labelled[i as usize] && holdout(rows[i as usize].orcid))
-        .collect();
     Units {
         train,
-        pool,
+        units: t.reps.len(),
+        pool: t.pool,
         calib,
         strata,
-        held,
-        labelled_mentions,
-        units: reps.len(),
+        held: t.held,
+        labelled_mentions: t.labelled_mentions,
         train_pool,
         calib_pool,
-        rho_pool,
+        rho_pool: t.rho_pool,
         strata_pool,
     }
 }
@@ -408,9 +427,12 @@ impl Cells {
 
 type CellRow = (Item, Item, u16, u16, Option<u16>, Option<u16>);
 
-pub fn decoy_labels<P: Pass>(pass: &P, pool: &[u32]) -> Vec<Vec<(u32, f64)>> {
-    let rows = &pass.mentions().rows;
-    let labels: Vec<Vec<(u32, f64)>> = pool.par_iter().map(|&i| pass.label(i as usize)).collect();
+pub fn decoy_labels(
+    rows: &[Mention],
+    pool: &[u32],
+    label: impl Fn(usize) -> Vec<(u32, f64)> + Sync,
+) -> Vec<Vec<(u32, f64)>> {
+    let labels: Vec<Vec<(u32, f64)>> = pool.par_iter().map(|&i| label(i as usize)).collect();
     let mut order: Vec<(u64, u32)> = pool
         .iter()
         .enumerate()
@@ -813,7 +835,7 @@ pub fn fit<P: Pass>(
         .iter()
         .map(|&i| model.trust.rho[rows[i as usize].own as usize] as f32)
         .collect();
-    let decoys = decoy_labels(pass, &u.pool);
+    let decoys = decoy_labels(&pass.mentions().rows, &u.pool, |i| pass.label(i));
     let mut aggs: Vec<Agg> = Vec::new();
     let mut rounds = Vec::new();
     let mut samples = 0;

@@ -302,11 +302,6 @@ fn main() -> Result<()> {
                 Some(d) => d,
                 None => config.align_dir()?,
             };
-            let log = if out == config.align_dir()? {
-                config.log_path("align-place")
-            } else {
-                out.join("align-place.log")
-            };
             place::run(&place::Options {
                 snapshot: config.out_dir(),
                 ror: config
@@ -318,12 +313,12 @@ fn main() -> Result<()> {
                 evidence: config.evidence_dir(),
                 institutions: config.institutions_path(),
                 org: org.unwrap_or_else(|| out.clone()),
+                log: out.join("align-place.log"),
                 out,
                 keys,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
-                log,
             })
         }
         Command::AlignRole {
@@ -334,14 +329,15 @@ fn main() -> Result<()> {
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
+            let out = config.align_dir()?;
             role::run(&role::Options {
                 snapshot: config.out_dir(),
                 union: config.evidence_dir().join("union"),
                 embed: embed.unwrap_or_else(|| config.root().join("embed/bge-m3/v2")),
-                out: config.align_dir()?,
+                log: out.join("align-role.log"),
+                out,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
-                log: config.log_path("align-role"),
                 clusters: role::CLUSTERS,
                 min_labelled: role::MIN_LABELLED,
                 parts: role::PARTS,
@@ -377,11 +373,11 @@ fn main() -> Result<()> {
                     None => config.align_dir()?,
                 },
                 spill: spill.unwrap_or_else(|| out.join(".topic-spill")),
+                log: out.join("align-topic.log"),
                 out,
                 hide,
                 release: config.release_year()?,
                 sample_shift,
-                log: config.log_path("align-topic"),
             })
         }
         Command::MatcherTexts {

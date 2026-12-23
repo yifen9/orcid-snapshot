@@ -354,11 +354,15 @@ pub fn run(o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, ListArray, UInt32Array, UInt64Array};
+    use crate::mention;
+    use crate::ror::Ror;
+    use arrow_array::{ArrayRef, ListArray, UInt16Array, UInt32Array, UInt64Array};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Fields};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::sync::Arc;
+
+    const ORCID: &str = "0000-0002-1825-0097";
 
     fn names() -> Countries {
         [("US", "United States"), ("DE", "Germany")]
@@ -398,19 +402,69 @@ mod tests {
         w.close().unwrap();
     }
 
-    fn org(path: &Path, rows: &[[Option<&str>; 4]]) {
-        let column = |k: usize| strings(&rows.iter().map(|r| r[k]).collect::<Vec<_>>());
-        write(path, (0..4).map(|k| (ORG[k], column(k))).collect());
+    fn person(n: usize) -> Vec<(&'static str, ArrayRef)> {
+        vec![
+            ("orcid", strings(&vec![Some(ORCID); n])),
+            (
+                "put_code",
+                Arc::new(UInt64Array::from_iter_values(1..=n as u64)),
+            ),
+        ]
+    }
+
+    fn years(names: &[&'static str], n: usize) -> Vec<(&'static str, ArrayRef)> {
+        names
+            .iter()
+            .map(|d| (*d, Arc::new(UInt16Array::from(vec![None; n])) as ArrayRef))
+            .collect()
+    }
+
+    fn org(path: &Path, table: usize, rows: &[[Option<&str>; 4]]) {
+        let n = rows.len();
+        let mut columns = person(n);
+        if table == 0 {
+            columns.push(("section", strings(&vec![Some("employment"); n])));
+        }
+        for (k, name) in ORG.iter().enumerate() {
+            columns.push((
+                name,
+                strings(&rows.iter().map(|r| r[k]).collect::<Vec<_>>()),
+            ));
+        }
+        columns.push(("disambiguated_id", strings(&vec![None; n])));
+        columns.push(("disambiguation_source", strings(&vec![None; n])));
+        let dates: &[&str] = if table == 2 {
+            &["completion_year"]
+        } else {
+            &["start_year", "end_year"]
+        };
+        columns.extend(years(dates, n));
+        write(path, columns);
     }
 
     fn hosts(path: &Path, rows: &[Option<Vec<[Option<&str>; 4]>>]) {
         let flat: Vec<&[Option<&str>; 4]> = rows.iter().flatten().flatten().collect();
-        let fields: Fields = HOST
+        let names = [
+            HOST[0],
+            HOST[1],
+            HOST[2],
+            HOST[3],
+            "disambiguated_id",
+            "disambiguation_source",
+        ];
+        let fields: Fields = names
             .iter()
             .map(|n| Field::new(*n, DataType::Utf8, true))
             .collect();
-        let children = (0..4)
-            .map(|k| strings(&flat.iter().map(|r| r[k]).collect::<Vec<_>>()))
+        let children = (0..names.len())
+            .map(|k| {
+                strings(
+                    &flat
+                        .iter()
+                        .map(|r| r.get(k).copied().flatten())
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         let items = StructArray::new(fields.clone(), children, None);
         let lengths = rows.iter().map(|r| r.as_ref().map_or(0, Vec::len));
@@ -421,15 +475,15 @@ mod tests {
             Arc::new(items),
             Some(valid.into()),
         );
-        write(path, vec![("hosts", Arc::new(list) as ArrayRef)]);
+        let mut columns = person(rows.len());
+        columns.push(("hosts", Arc::new(list) as ArrayRef));
+        columns.extend(years(&["start_year", "end_year"], rows.len()));
+        write(path, columns);
     }
 
-    #[test]
-    fn matcher_texts_lists_every_distinct_text_of_every_table_once_in_byte_order_with_its_mention_count()
-     {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("2026-10");
-        let ror = dir.path().join("ror");
+    fn snapshot(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let root = dir.join("2026-10");
+        let ror = dir.join("ror");
         write(
             &ror.join("ror_locations.parquet"),
             vec![
@@ -451,10 +505,10 @@ mod tests {
         let mit = [Some("MIT"), Some("Cambridge"), None, Some("US")];
         let tub = [Some("TU Berlin"), None, None, Some("DE")];
         let zed = [Some("Zed"), None, None, Some("ZZ")];
-        org(&root.join("affiliations/a.parquet"), &[mit, tub]);
-        org(&root.join("affiliations/b.parquet"), &[mit]);
-        org(&root.join("fundings/a.parquet"), &[zed, mit]);
-        org(&root.join("peer_reviews/a.parquet"), &[[None; 4]]);
+        org(&root.join("affiliations/a.parquet"), 0, &[mit, tub]);
+        org(&root.join("affiliations/b.parquet"), 0, &[mit]);
+        org(&root.join("fundings/a.parquet"), 1, &[zed, mit]);
+        org(&root.join("peer_reviews/a.parquet"), 2, &[[None; 4]]);
         hosts(
             &root.join("research_resources/a.parquet"),
             &[Some(vec![tub, mit]), None, Some(vec![])],
@@ -462,11 +516,19 @@ mod tests {
         let out = root.join("matcher/texts.parquet");
         run(&Options {
             snapshot: root.clone(),
-            ror,
+            ror: ror.clone(),
             out: out.clone(),
-            log: dir.path().join("log"),
+            log: dir.join("log"),
         })
         .unwrap();
+        (root, ror, out)
+    }
+
+    #[test]
+    fn matcher_texts_lists_every_distinct_text_of_every_table_once_in_byte_order_with_its_mention_count()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _, out) = snapshot(dir.path());
         let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&out).unwrap())
             .unwrap()
             .build()
@@ -495,5 +557,28 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!root.join("matcher/.texts-spill").exists());
+    }
+
+    #[test]
+    fn the_mention_loader_gives_every_mention_of_every_table_and_every_host_the_id_that_matcher_texts_wrote()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, ror, out) = snapshot(dir.path());
+        let index = Index::load(&out, &ror).unwrap();
+        let ms = mention::load(&root, &Ror::default(), Some(&index), |_| {}).unwrap();
+        let got: Vec<(u8, u32)> = ms.rows.iter().map(|m| (m.table, m.text)).collect();
+        assert_eq!(
+            got,
+            [
+                (0, 1),
+                (0, 2),
+                (0, 1),
+                (1, 3),
+                (1, 1),
+                (2, 0),
+                (3, 2),
+                (3, 1)
+            ]
+        );
     }
 }

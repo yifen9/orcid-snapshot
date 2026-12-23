@@ -49,8 +49,8 @@ def parts(rows, shard, shards):
     return range(shard * count // shards, (shard + 1) * count // shards)
 
 
-def name(run, j):
-    return f"outputs/{run}/{j * job.PART:08d}.parquet"
+def name(run, step, j):
+    return f"{job.key(run, step, j)}.parquet"
 
 
 def upload(repo, args):
@@ -68,20 +68,21 @@ def upload(repo, args):
     print(f"inputs/{args.name}.parquet: {table.num_rows} texts")
 
 
-def states(repo, plan):
-    present = repo.files()
+def states(repo, plan, step, present):
     out = []
     for shard in range(plan["shards"]):
         expected = parts(plan["rows"], shard, plan["shards"])
-        done = sum(name(plan["run"], j) in present for j in expected)
-        ident = plan["jobs"].get(str(shard))
+        done = sum(name(plan["run"], step, j) in present for j in expected)
+        ident = plan["jobs"][step].get(str(shard))
         stage = repo.api.inspect_job(job_id=ident).status.stage if ident else "NONE"
         if done == len(expected):
             state = "done"
         elif stage in LIVE:
             state = "running"
-        else:
+        elif ident:
             state = "failed"
+        else:
+            state = "unsubmitted"
         out.append((shard, state, done, len(expected), ident, stage))
     return out
 
@@ -110,18 +111,27 @@ def submit(repo, args):
             "input": args.input,
             "shards": args.shards,
             "rows": pq.ParquetFile(local).metadata.num_rows,
+            "texts_sha256": job.sha256(local),
             "revision": commit.oid,
-            "jobs": {},
+            "jobs": {step: {} for step in job.STEPS},
         }
     revision = plan["revision"]
     url = f"https://huggingface.co/datasets/{repo.repo}/resolve/{revision}/code/matcher.py"
-    for shard, state, *_ in states(repo, plan):
-        if state != "failed":
+    present = repo.files()
+    earlier = job.STEPS[: job.STEPS.index(args.step)]
+    blocked = {
+        shard
+        for step in earlier
+        for shard, state, *_ in states(repo, plan, step, present)
+        if state not in ("done", "unsubmitted")
+    }
+    for shard, state, *_ in states(repo, plan, args.step, present):
+        if state not in ("failed", "unsubmitted") or shard in blocked:
             continue
         command = (
             f'curl -sfL -H "Authorization: Bearer $HF_TOKEN" {url} -o /tmp/matcher.py'
-            f" && uv run /tmp/matcher.py --repo {repo.repo} --revision {revision}"
-            f" --input {args.input} --run {args.run}"
+            f" && uv run /tmp/matcher.py --step {args.step} --repo {repo.repo}"
+            f" --revision {revision} --input {args.input} --run {args.run}"
             f" --shard {shard} --shards {args.shards}"
         )
         info = repo.api.run_job(
@@ -131,11 +141,11 @@ def submit(repo, args):
             secrets={"HF_TOKEN": os.environ["HF_TOKEN"]},
             flavor=args.flavor,
             timeout=args.timeout,
-            name=f"orcid-matcher-{args.run}-{shard:03d}",
-            labels={"run": args.run, "shard": str(shard)},
+            name=f"orcid-matcher-{args.run}-{args.step}-{shard:03d}",
+            labels={"run": args.run, "step": args.step, "shard": str(shard)},
         )
-        plan["jobs"][str(shard)] = info.id
-        print(f"{shard:03d} submitted {info.id}")
+        plan["jobs"][args.step][str(shard)] = info.id
+        print(f"{args.step} {shard:03d} submitted {info.id}")
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(plan, indent=1) + "\n")
@@ -143,54 +153,60 @@ def submit(repo, args):
 
 
 def status(repo, args):
-    found = states(repo, repo.plan(args.run))
-    for shard, state, done, expected, ident, stage in found:
-        print(f"{shard:03d} {state} {done}/{expected} {ident} {stage}")
-    return 0 if all(s[1] == "done" for s in found) else 1
+    plan = repo.plan(args.run)
+    present = repo.files()
+    finished = True
+    for step in job.STEPS:
+        for shard, state, done, expected, ident, stage in states(
+            repo, plan, step, present
+        ):
+            print(f"{step} {shard:03d} {state} {done}/{expected} {ident} {stage}")
+            finished &= step != "score" or state == "done"
+    return 0 if finished else 1
 
 
 def fetch(repo, args):
     plan = repo.plan(args.run)
-    texts = pq.ParquetFile(repo.dir / "texts.parquet").metadata.num_rows
-    if plan["rows"] != texts:
-        raise SystemExit(
-            f"run {args.run} has {plan['rows']} rows, texts.parquet {texts}"
-        )
-    names = [name(args.run, j) for j in parts(texts, 0, 1)]
-    missing = sorted(set(names) - repo.files())
-    if missing:
-        raise SystemExit(f"{len(missing)} parts missing, first {missing[0]}")
+    local = repo.dir / "texts.parquet"
+    digest = job.sha256(local)
+    if plan["texts_sha256"] != digest:
+        raise SystemExit(f"run {args.run} scored other texts than {local}")
+    texts = pq.ParquetFile(local).metadata.num_rows
+    present = repo.files()
     scores = repo.dir / "scores"
     staging = repo.dir / ".fetch"
     scores.mkdir(parents=True, exist_ok=True)
-    start = 0
-    for n in names:
-        target = scores / Path(n).name
-        stem = n.removesuffix(".parquet")
+    missing = []
+    for j in parts(texts, 0, 1):
+        n = name(args.run, "score", j)
+        target = scores / f"{j * job.PART:08d}.parquet"
         if not target.exists():
+            if n not in present:
+                missing.append(n)
+                continue
+            stem = n.removesuffix(".parquet")
             for suffix in (".json", ".parquet"):
                 hf_hub_download(
                     repo.repo, stem + suffix, repo_type="dataset", local_dir=staging
                 )
-            meta = json.loads((staging / f"{stem}.json").read_text())
-            if (meta["revision"], meta["input"]) != (plan["revision"], plan["input"]):
-                raise SystemExit(
-                    f"{n} comes from {meta['input']} at {meta['revision']}"
-                )
             (staging / f"{stem}.json").rename(target.with_suffix(".json"))
             (staging / n).rename(target)
+        meta = json.loads(target.with_suffix(".json").read_text())
+        source = (meta["revision"], meta["input"], meta["texts_sha256"])
+        if source != (plan["revision"], plan["input"], digest):
+            raise SystemExit(f"{target} comes from {source}")
         table = pq.read_table(target)
         ids = table.column("id").to_numpy()
-        if not np.array_equal(ids, np.arange(start, start + len(ids))):
+        start = j * job.PART
+        if not np.array_equal(ids, np.arange(start, min(start + job.PART, texts))):
             raise SystemExit(f"{target} does not hold ids {start}..")
         lengths = [pc.list_value_length(table.column(c)) for c in LISTS]
         if any(not pc.all(pc.equal(lengths[0], x)).as_py() for x in lengths[1:]):
             raise SystemExit(f"{target} has lists of unequal length")
-        start += len(ids)
     shutil.rmtree(staging, ignore_errors=True)
-    if start != texts:
-        raise SystemExit(f"{start} ids for {texts} texts")
-    print(f"{scores}: {len(names)} parts, ids 0..{texts - 1} each once")
+    if missing:
+        raise SystemExit(f"{len(missing)} parts not scored yet, first {missing[0]}")
+    print(f"{scores}: ids 0..{texts - 1} each once")
 
 
 def main():
@@ -201,6 +217,7 @@ def main():
     p.add_argument("name")
     p.add_argument("file")
     p = commands.add_parser("submit")
+    p.add_argument("--step", required=True, choices=job.STEPS)
     p.add_argument("--input", required=True)
     p.add_argument("--run", required=True)
     p.add_argument("--shards", type=int, required=True)

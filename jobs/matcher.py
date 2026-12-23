@@ -45,6 +45,7 @@ MODEL_SHA256 = "54bfbe3f0905cddb7df65a5cc5a54f50744412ba6373010ffc3371513dc2172f
 BASE = "intfloat/multilingual-e5-base"
 BASE_REVISION = "d128750597153bb5987e10b1c3493a34e5a4502a"
 IGNORE = ["onnx/*", "openvino/*", "*.bin", "*.onnx", "*.h5", "*.msgpack"]
+STEPS = ("lex2", "score")
 GENERATORS = ["lex2", "dense_me5b_chunks"]
 EMPTY = ["neighbour", "top5"]
 CHOOSER = "chooser_student.json"
@@ -83,6 +84,10 @@ def fetch(url, path):
     raise SystemExit(f"could not fetch {url}")
 
 
+def key(run, step, j):
+    return f"outputs/{run}/{step}/{j * PART:08d}"
+
+
 def install():
     repo = WORK / "repo"
     archive = WORK / "source.tar.gz"
@@ -95,6 +100,11 @@ def install():
     for name, entry in manifest["files"].items():
         if "sha256" in entry and sha256(repo / "models" / name) != entry["sha256"]:
             raise SystemExit(f"models/{name} does not match MANIFEST.json")
+    sys.path.insert(0, str(repo))
+    return repo
+
+
+def install_student():
     tarball = WORK / "student_model.tar.gz"
     fetch(STUDENT, tarball)
     if sha256(tarball) != STUDENT_SHA256:
@@ -104,7 +114,7 @@ def install():
     tarball.unlink()
     if sha256(WORK / "student_model/model.pt") != MODEL_SHA256:
         raise SystemExit("model.pt has the wrong sha256")
-    return repo
+    return WORK / "student_model"
 
 
 def cpus():
@@ -133,6 +143,25 @@ def lex_task(texts):
     return out, time.process_time() - start
 
 
+def stored_task(args, j, wanted):
+    path = hf_hub_download(
+        args.repo, f"{key(args.run, 'lex2', j)}.parquet", repo_type="dataset"
+    )
+    meta = json.loads(
+        Path(
+            hf_hub_download(
+                args.repo, f"{key(args.run, 'lex2', j)}.json", repo_type="dataset"
+            )
+        ).read_text()
+    )
+    if meta["texts_sha256"] != STATE["meta"]["texts_sha256"]:
+        raise RuntimeError(f"stored ranks of part {j} come from other texts")
+    data = pq.read_table(path)
+    if data.column("id").to_pylist() != wanted:
+        raise RuntimeError(f"stored ranks of part {j} hold other ids")
+    return data.column("lex2").to_pylist(), 0.0
+
+
 def chooser_task(items):
     start = time.process_time()
     chooser = STATE["chooser"]
@@ -149,31 +178,6 @@ def chooser_task(items):
 
 def chunks(values, size):
     return [values[k : k + size] for k in range(0, len(values), size)]
-
-
-def predict32(model, tok, records, dev, maxlen):
-    import torch
-
-    student = STATE["student"]
-    model.eval()
-    order = sorted(
-        range(len(records)), key=lambda i: len(records[i]["s"]) + len(records[i]["c"])
-    )
-    out = [0.0] * len(records)
-    batches = student._Batches(tok, records, order, STUDENT_BATCH, maxlen)
-    loader = torch.utils.data.DataLoader(
-        batches,
-        batch_size=None,
-        num_workers=LOADERS,
-        prefetch_factor=8,
-        collate_fn=lambda x: x,
-    )
-    with torch.no_grad():
-        for idx, e in loader:
-            z = model(e["input_ids"].to(dev), e["attention_mask"].to(dev))
-            for j, p in zip(idx, torch.sigmoid(z.float()).cpu().tolist()):
-                out[j] = p
-    return out
 
 
 def score_part(texts, lexed, clock):
@@ -201,12 +205,8 @@ def score_part(texts, lexed, clock):
         for k, (s, pool) in enumerate(zip(texts, pools, strict=True))
         for i in pool
     ]
-    records = [{"s": s[:1500], "c": ix.card(i)} for _, s, i in pairs]
-    model, tok, dev, maxlen = STATE["model"]
-    p = predict32(model, tok, records, dev, maxlen)
-    torch.cuda.synchronize()
+    rounded = STATE["student"].p_for(STATE["model"], ix, pairs, workers=LOADERS)
     clock["student"] = time.time() - start
-    rounded = {(k, i): round(q, 4) for (k, _, i), q in zip(pairs, p)}
     js = [{i: rounded[(k, i)] for i in pool} for k, pool in enumerate(pools)]
     keep = {g: n for g, n in STATE["pool_sizes"]}
     items = [
@@ -235,12 +235,12 @@ def table(ids, pools, js, scores):
     )
 
 
-def upload(api, args, name, data, clock):
-    path = WORK / "out" / f"{name}.parquet"
+def upload(api, args, j, data, clock):
+    prefix = key(args.run, args.step, j)
+    path = WORK / "out" / f"{j}.parquet"
     pq.write_table(data, path, compression="zstd")
-    meta = WORK / "out" / f"{name}.json"
+    meta = WORK / "out" / f"{j}.json"
     meta.write_text(json.dumps({**STATE["meta"], **clock}, indent=1) + "\n")
-    prefix = f"outputs/{args.run}/{name}"
     for attempt in range(ATTEMPTS):
         try:
             api.create_commit(
@@ -250,7 +250,7 @@ def upload(api, args, name, data, clock):
                     CommitOperationAdd(f"{prefix}.json", str(meta)),
                     CommitOperationAdd(f"{prefix}.parquet", str(path)),
                 ],
-                commit_message=f"{args.run} {name}",
+                commit_message=f"{args.run} {args.step} {j * PART:08d}",
             )
             log(f"uploaded {prefix}")
             return
@@ -260,74 +260,77 @@ def upload(api, args, name, data, clock):
     raise RuntimeError(f"could not upload {prefix}")
 
 
-def main():
-    STATE["t0"] = time.time()
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--input", required=True)
-    parser.add_argument("--run", required=True)
-    parser.add_argument("--shard", type=int, default=0)
-    parser.add_argument("--shards", type=int, default=1)
-    args = parser.parse_args()
-    if os.environ.get("PYTHONHASHSEED") != "0":
-        raise SystemExit("PYTHONHASHSEED must be 0")
-    shutil.rmtree(WORK, ignore_errors=True)
-    (WORK / "out").mkdir(parents=True)
-    api = HfApi()
-    source = pq.read_table(
-        hf_hub_download(
-            args.repo,
-            f"inputs/{args.input}.parquet",
-            repo_type="dataset",
-            revision=args.revision,
-        ),
-        columns=["id", "text"],
-    )
-    ids = source.column("id").to_pylist()
-    texts = [t or "" for t in source.column("text").to_pylist()]
-    parts = -(-len(texts) // PART)
-    mine = range(
-        args.shard * parts // args.shards, (args.shard + 1) * parts // args.shards
-    )
-    present = set(api.list_repo_files(args.repo, repo_type="dataset"))
-    todo = [
-        j for j in mine if f"outputs/{args.run}/{j * PART:08d}.parquet" not in present
-    ]
-    log(
-        f"{len(texts):,} texts, parts {mine.start}..{mine.stop} of {parts}, {len(todo)} to do"
-    )
-    if not todo:
-        return
+def setup():
     repo = install()
-    sys.path.insert(0, str(repo))
+    from matcher import candidates as cg
+    from matcher.retrieve import Index
+
+    cards = repo / "models" / "institutions.jsonl.gz"
+    STATE.update(cg=cg, ix=Index(str(cards)))
+    return repo, cards
+
+
+def lex_step(api, args, ids, texts, todo, span):
+    setup()
+    STATE["meta"]["generator"] = GENERATORS[0]
+    STATE["meta"]["workers"] = cpus()
+    gc.collect()
+    gc.freeze()
+    pool = multiprocessing.get_context("fork").Pool(cpus())
+    log(f"matcher {COMMIT} installed, cards loaded, {cpus()} workers")
+    uploads = ThreadPoolExecutor(1)
+    sent = []
+    for j in todo:
+        start = time.time()
+        rows = span(j)
+        results = pool.map(
+            lex_task, chunks(texts[rows.start : rows.stop], LEX_TASK), chunksize=1
+        )
+        clock = {
+            "rows": len(rows),
+            "lex2_cpu": sum(c for _, c in results),
+            "seconds": time.time() - start,
+            "finished_at": time.time() - STATE["t0"],
+        }
+        data = pa.table(
+            {
+                "id": pa.array(ids[rows.start : rows.stop], pa.uint32()),
+                "lex2": pa.array(
+                    [r for chunk, _ in results for r in chunk], pa.list_(pa.int64())
+                ),
+            }
+        )
+        sent.append(uploads.submit(upload, api, args, j, data, clock))
+        log(f"part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
+    for future in sent:
+        future.result()
+    pool.close()
+    pool.join()
+
+
+def score_step(api, args, ids, texts, todo, span, present):
+    repo, cards = setup()
     import torch
     import transformers
-    from matcher import candidates as cg
     from matcher import student
     from matcher.decider import POOL, Features
     from matcher.gbt import load_decider
-    from matcher.retrieve import Index
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     models = repo / "models"
-    cards = models / "institutions.jsonl.gz"
-    ix = Index(str(cards))
     chooser_path = models / CHOOSER
     fset = json.loads(chooser_path.read_text()).get("fset", "v1")
     features = Features(
-        ix,
+        STATE["ix"],
         str(models / "lineage.jsonl.gz"),
         ror_rel=str(models / "ror_rel.jsonl.gz") if fset == "ror" else None,
     )
     STATE.update(
-        cg=cg,
-        ix=ix,
         student=student,
         chooser=load_decider(str(chooser_path), features),
         ror=ror_map(cards),
-        dense_names=cg.names_for_dense(ix),
+        dense_names=STATE["cg"].names_for_dense(STATE["ix"]),
         pool_sizes=POOL,
         base=snapshot_download(BASE, revision=BASE_REVISION, ignore_patterns=IGNORE),
     )
@@ -336,44 +339,37 @@ def main():
     gc.collect()
     gc.freeze()
     pool = multiprocessing.get_context("fork").Pool(workers)
-    STATE["model"] = student.load(str(WORK / "student_model"), STATE["base"])
-    STATE["meta"] = {
-        "run": args.run,
-        "input": args.input,
-        "revision": args.revision,
-        "shard": args.shard,
-        "shards": args.shards,
-        "texts": len(texts),
-        "repo_commit": COMMIT,
-        "model_pt_sha256": MODEL_SHA256,
-        "base_model": BASE,
-        "base_revision": BASE_REVISION,
-        "generators": GENERATORS,
-        "generators_empty": EMPTY,
-        "chooser": CHOOSER,
-        "chooser_fset": fset,
-        "dense_device": DEVICE,
-        "student_dtype": "float32",
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "gpu": torch.cuda.get_device_name(),
-        "cpus": cpus(),
-        "workers": workers,
-        "pythonhashseed": os.environ["PYTHONHASHSEED"],
-    }
+    STATE["model"] = student.load(str(install_student()), STATE["base"])
+    STATE["meta"].update(
+        {
+            "model_pt_sha256": MODEL_SHA256,
+            "base_model": BASE,
+            "base_revision": BASE_REVISION,
+            "generators": GENERATORS,
+            "generators_empty": EMPTY,
+            "chooser": CHOOSER,
+            "chooser_fset": fset,
+            "dense_device": DEVICE,
+            "student_dtype": "bfloat16 autocast",
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "gpu": torch.cuda.get_device_name(),
+            "workers": workers,
+        }
+    )
     start = time.time()
-    _, STATE["names"] = cg.dense_chunks_all(
+    _, STATE["names"] = STATE["cg"].dense_chunks_all(
         [""], STATE["dense_names"], model_name=STATE["base"], device=DEVICE
     )
     STATE["meta"]["names_seconds"] = time.time() - start
     STATE["meta"]["setup_seconds"] = time.time() - STATE["t0"]
     log(f"student on {STATE['model'][2]}, {STATE['meta']['gpu']}, names embedded")
 
-    def span(j):
-        return range(j * PART, min((j + 1) * PART, len(texts)))
-
     def submit_lex(j):
         rows = span(j)
+        if f"{key(args.run, 'lex2', j)}.parquet" in present:
+            wanted = ids[rows.start : rows.stop]
+            return pool.starmap_async(stored_task, [(args, j, wanted)])
         return pool.map_async(
             lex_task, chunks(texts[rows.start : rows.stop], LEX_TASK), chunksize=1
         )
@@ -394,11 +390,12 @@ def main():
         clock["finished_at"] = time.time() - STATE["t0"]
         rows = span(j)
         data = table(ids[rows.start : rows.stop], pools, js, scores)
-        sent.append(uploads.submit(upload, api, args, f"{j * PART:08d}", data, clock))
+        sent.append(uploads.submit(upload, api, args, j, data, clock))
         log(f"part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
 
     for n, j in enumerate(todo):
         clock = {"begin": time.time(), "rows": len(span(j))}
+        clock["stored_ranks"] = int(f"{key(args.run, 'lex2', j)}.parquet" in present)
         start = time.time()
         results = lex.pop(j).get()
         clock["wait_lex"] = time.time() - start
@@ -417,6 +414,65 @@ def main():
         future.result()
     pool.close()
     pool.join()
+
+
+def main():
+    STATE["t0"] = time.time()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--step", required=True, choices=STEPS)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--shard", type=int, default=0)
+    parser.add_argument("--shards", type=int, default=1)
+    args = parser.parse_args()
+    if os.environ.get("PYTHONHASHSEED") != "0":
+        raise SystemExit("PYTHONHASHSEED must be 0")
+    shutil.rmtree(WORK, ignore_errors=True)
+    (WORK / "out").mkdir(parents=True)
+    api = HfApi()
+    local = hf_hub_download(
+        args.repo,
+        f"inputs/{args.input}.parquet",
+        repo_type="dataset",
+        revision=args.revision,
+    )
+    source = pq.read_table(local, columns=["id", "text"])
+    ids = source.column("id").to_pylist()
+    texts = [t or "" for t in source.column("text").to_pylist()]
+    STATE["meta"] = {
+        "run": args.run,
+        "step": args.step,
+        "input": args.input,
+        "revision": args.revision,
+        "shard": args.shard,
+        "shards": args.shards,
+        "texts": len(texts),
+        "texts_sha256": sha256(local),
+        "repo_commit": COMMIT,
+        "cpus": cpus(),
+        "pythonhashseed": os.environ["PYTHONHASHSEED"],
+    }
+    parts = -(-len(texts) // PART)
+    mine = range(
+        args.shard * parts // args.shards, (args.shard + 1) * parts // args.shards
+    )
+    present = set(api.list_repo_files(args.repo, repo_type="dataset"))
+    todo = [j for j in mine if f"{key(args.run, args.step, j)}.parquet" not in present]
+    log(
+        f"{args.step}: {len(texts):,} texts, parts {mine.start}..{mine.stop} of {parts}, {len(todo)} to do"
+    )
+    if not todo:
+        return
+
+    def span(j):
+        return range(j * PART, min((j + 1) * PART, len(texts)))
+
+    if args.step == "lex2":
+        lex_step(api, args, ids, texts, todo, span)
+    else:
+        score_step(api, args, ids, texts, todo, span, present)
     log("done")
 
 
