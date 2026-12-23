@@ -473,6 +473,14 @@ def pair_path(out, j):
     return out / f"{j * PAIR_PART:08d}.parquet"
 
 
+def done(target, stamp):
+    side = target.with_suffix(".json")
+    if not (target.exists() and side.exists()):
+        return False
+    meta = json.loads(side.read_text())
+    return all(meta.get(k) == v for k, v in stamp.items())
+
+
 def pairs_step(args):
     directory = matcher_dir(args)
     source = directory / "pairs.parquet"
@@ -484,8 +492,20 @@ def pairs_step(args):
     data = pq.read_table(source, columns=["text_id", "text", "record", "rors"])
     rows = data.num_rows
     count = -(-rows // PAIR_PART)
-    todo = [j for j in range(count) if not pair_path(out, j).exists()]
-    log(f"{PAIRS}: {rows:,} pairs in {source}, {count} parts, {len(todo)} to do")
+    stamp = {"pairs_sha256": sha256(source), "texts_sha256": sha256(texts_path)}
+    names = {pair_path(out, j).stem for j in range(count)}
+    stale = [
+        f
+        for f in out.iterdir()
+        if f.suffix in (".parquet", ".json") and f.stem not in names
+    ]
+    for f in stale:
+        f.unlink()
+    todo = [j for j in range(count) if not done(pair_path(out, j), stamp)]
+    log(
+        f"{PAIRS}: {rows:,} pairs in {source}, {count} parts, {len(todo)} to do, "
+        f"{len(stale)} files beyond the list removed"
+    )
     if not todo:
         return
     import torch
@@ -506,8 +526,7 @@ def pairs_step(args):
         if ror and i in ix.inst:
             byror.setdefault(ror.strip().lower(), []).append(i)
     meta = {
-        "pairs_sha256": sha256(source),
-        "texts_sha256": sha256(texts_path),
+        **stamp,
         "repo_commit": COMMIT,
         "model_pt_sha256": MODEL_SHA256,
         "base_model": BASE,
@@ -560,8 +579,8 @@ def pairs_step(args):
         }
         target = pair_path(out, j)
         text = json.dumps({**meta, **clock}, indent=1) + "\n"
-        atomic(target.with_suffix(".json"), lambda v, t: t.write_text(v), text)
         atomic(target, lambda v, t: pq.write_table(v, t, compression="zstd"), table)
+        atomic(target.with_suffix(".json"), lambda v, t: t.write_text(v), text)
         log(f"pairs part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
 
 
