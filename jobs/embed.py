@@ -30,11 +30,9 @@ BUDGET = 1 << 17
 MAX_BATCH = 1 << 11
 QUERY_BLOCK = 1 << 13
 CANDIDATE_BLOCK = 1 << 17
-ORG_COUNTRY_K = 16
-ORG_GLOBAL_K = 4
 NEIGHBOUR_K = 16
 WORK = Path("/tmp/embed")
-INPUTS = ("org_names", "ror_names", "role_titles", "departments")
+INPUTS = ("role_titles", "departments")
 PREFIX = "v2"
 
 
@@ -198,147 +196,6 @@ def search(emb, index, query_rows, candidates, candidate_rows, k, exclude_self):
         yield qid[keep], rank[keep], nb[keep], v[keep]
 
 
-def first_k(groups, k):
-    order = np.argsort(groups, axis=1, kind="stable")
-    ordered = np.take_along_axis(groups, order, 1)
-    new = np.ones(ordered.shape, dtype=bool)
-    new[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
-    first = np.empty_like(new)
-    np.put_along_axis(first, order, new, 1)
-    return first.sum(1) >= k, np.argsort(~first, axis=1, kind="stable")[:, :k]
-
-
-def top_distinct(queries, candidates, groups, k, stats):
-    width = min(4 * k, len(candidates))
-    values = np.empty((len(queries), k), dtype=np.float32)
-    rows = np.empty((len(queries), k), dtype=np.int64)
-    pending = np.arange(len(queries))
-    while len(pending):
-        v, i = top(queries[torch.from_numpy(pending).cuda()], candidates, width)
-        enough, pick = first_k(groups[i], k)
-        done = enough | (width >= len(candidates))
-        values[pending[done]] = np.take_along_axis(v[done], pick[done], 1)
-        rows[pending[done]] = np.take_along_axis(i[done], pick[done], 1)
-        pending = pending[~done]
-        stats["widened"] += len(pending)
-        width = min(2 * width, len(candidates))
-    return values, rows
-
-
-def search_distinct(emb, index, query_rows, candidates, groups, k, stats):
-    query_rows = query_rows[np.argsort(index[query_rows], kind="stable")]
-    k = min(k, len(np.unique(groups)))
-    for lo in range(0, len(query_rows), QUERY_BLOCK):
-        q = query_rows[lo : lo + QUERY_BLOCK]
-        v, i = top_distinct(gather(emb, index[q]), candidates, groups, k, stats)
-        rank = np.broadcast_to(np.arange(1, i.shape[1] + 1, dtype=np.uint8), i.shape)
-        qid = np.broadcast_to(q[:, None], i.shape)
-        yield qid.ravel(), rank.ravel(), i.ravel(), v.ravel()
-
-
-def explode(table, column):
-    lists = table.column(column).combine_chunks()
-    return pc.list_parent_indices(lists).to_numpy().astype(np.int64), pc.list_flatten(
-        lists
-    )
-
-
-def org_stage(embedder, tables, clock, stats, out):
-    start = time.time()
-    ror_index, stats["ror_names"] = embedder.embed(
-        tables["ror_names"].column("text"), WORK / "ror.npy"
-    )
-    clock.stage("embed_ror_names", start)
-    start = time.time()
-    org_index, stats["org_names"] = embedder.embed(
-        tables["org_names"].column("text"), WORK / "org.npy"
-    )
-    clock.stage("embed_org_names", start)
-    start = time.time()
-    ror_emb = np.load(WORK / "ror.npy", mmap_mode="r")
-    org_emb = np.load(WORK / "org.npy", mmap_mode="r")
-    ror_ids = tables["ror_names"].column("id").to_numpy().astype(np.int64)
-    org_ids = tables["org_names"].column("id").to_numpy().astype(np.int64)
-    ror_strings = tables["ror_names"].column("ror").combine_chunks()
-    ror_groups = pc.dictionary_encode(ror_strings).indices.to_numpy().astype(np.int64)
-    candidates = gather(ror_emb, ror_index)
-    schema = pa.schema(
-        [
-            ("org_id", pa.uint32()),
-            ("country", pa.string()),
-            ("rank", pa.uint8()),
-            ("ror", pa.string()),
-            ("best_name_id", pa.uint32()),
-            ("cosine", pa.float32()),
-            ("scope", pa.string()),
-        ]
-    )
-    result = {"rows": 0, "pairs": {"country": 0, "global": 0}, "widened": 0}
-    with pq.ParquetWriter(
-        out / "org_neighbours.parquet", schema, compression="zstd"
-    ) as writer:
-
-        def write(q, rank, nb, v, country, scope):
-            n = len(q)
-            writer.write_table(
-                pa.table(
-                    [
-                        pa.array(org_ids[q].astype(np.uint32)),
-                        pa.array([country] * n, pa.string()),
-                        pa.array(rank),
-                        ror_strings.take(pa.array(nb)),
-                        pa.array(ror_ids[nb].astype(np.uint32)),
-                        pa.array(np.clip(v, -1, 1).astype(np.float32)),
-                        pa.array([scope] * n, pa.string()),
-                    ],
-                    schema=schema,
-                )
-            )
-            result["rows"] += n
-
-        all_rows = np.arange(len(org_ids))
-        all_ror = np.arange(len(ror_ids))
-        result["pairs"]["global"] = len(all_rows) * len(all_ror)
-        for q, rank, i, v in search_distinct(
-            org_emb, org_index, all_rows, candidates, ror_groups, ORG_GLOBAL_K, result
-        ):
-            write(q, rank, all_ror[i], v, None, "global")
-        org_parent, org_country = explode(tables["org_names"], "countries")
-        ror_parent, ror_country = explode(tables["ror_names"], "countries")
-        org_codes = org_country.to_numpy(zero_copy_only=False)
-        ror_codes = ror_country.to_numpy(zero_copy_only=False)
-        by_country = {}
-        for code, parent in zip(ror_codes, ror_parent):
-            by_country.setdefault(code, []).append(parent)
-        query_order = np.argsort(org_codes, kind="stable")
-        codes, first = np.unique(org_codes[query_order], return_index=True)
-        bounds = list(first) + [len(query_order)]
-        for c, code in enumerate(codes):
-            if code not in by_country:
-                continue
-            query_rows = org_parent[query_order[bounds[c] : bounds[c + 1]]]
-            candidate_rows = np.array(by_country[code], dtype=np.int64)
-            result["pairs"]["country"] += len(query_rows) * len(candidate_rows)
-            local = candidates[torch.from_numpy(candidate_rows).cuda()]
-            for q, rank, i, v in search_distinct(
-                org_emb,
-                org_index,
-                query_rows,
-                local,
-                ror_groups[candidate_rows],
-                ORG_COUNTRY_K,
-                result,
-            ):
-                write(q, rank, candidate_rows[i], v, str(code), "country")
-            del local
-    del candidates
-    torch.cuda.empty_cache()
-    (WORK / "ror.npy").unlink()
-    (WORK / "org.npy").unlink()
-    clock.stage("neighbours_org", start)
-    return result
-
-
 def labelled_stage(embedder, table, key, id_name, partition, clock, stats, out):
     start = time.time()
     index, stats[key] = embedder.embed(table.column("text"), WORK / f"{key}.npy")
@@ -474,27 +331,28 @@ def main():
     rates = probe(embedder)
     clock.stage("probe", start)
     stats = {}
-    outputs = {"org_neighbours": org_stage(embedder, tables, clock, stats, out)}
-    outputs["role_neighbours"] = labelled_stage(
-        embedder,
-        tables["role_titles"],
-        "role_titles",
-        "role_id",
-        "section",
-        clock,
-        stats,
-        out,
-    )
-    outputs["department_neighbours"] = labelled_stage(
-        embedder,
-        tables["departments"],
-        "departments",
-        "department_id",
-        None,
-        clock,
-        stats,
-        out,
-    )
+    outputs = {
+        "role_neighbours": labelled_stage(
+            embedder,
+            tables["role_titles"],
+            "role_titles",
+            "role_id",
+            "section",
+            clock,
+            stats,
+            out,
+        ),
+        "department_neighbours": labelled_stage(
+            embedder,
+            tables["departments"],
+            "departments",
+            "department_id",
+            None,
+            clock,
+            stats,
+            out,
+        ),
+    }
     run = {
         "run": args.run,
         "limit": args.limit,

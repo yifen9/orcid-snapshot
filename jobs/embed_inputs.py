@@ -21,8 +21,6 @@ FORMAT = dict.fromkeys(
     c for c in range(sys.maxunicode + 1) if unicodedata.category(chr(c)) == "Cf"
 )
 SPACE = re.compile("[\t\n\v\f\r \x85\xa0  -     　]+")
-ORG_SOURCES = ("affiliations", "fundings", "peer_reviews")
-KIND_ORDER = "case kind when 'ror_display' then 0 when 'label' then 1 when 'alias' then 2 else 3 end"
 
 
 def canon(text):
@@ -78,7 +76,6 @@ def write(con, sql, path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--release", type=Path, default=DATA / "2026-10")
-    parser.add_argument("--ror", type=Path, default=DATA / "ref/ror-v2.16-2026-11-19")
     parser.add_argument(
         "--evidence", type=Path, default=DATA / "openalex-2026-10-14/person_years"
     )
@@ -100,18 +97,6 @@ def main():
     summary = {}
     con.execute(
         f"create table evidence as select distinct orcid from read_parquet('{args.evidence}/*.parquet')"
-    )
-    orgs = " union all ".join(
-        f"select org_name, org_country from {src(t)}" for t in ORG_SOURCES
-    )
-    con.execute(
-        f"""
-        create table org_raw as
-        select org_name as raw, org_country as country, count(*) as mentions
-        from ({orgs})
-        where org_name is not null
-        group by all
-        """
     )
     con.execute(
         f"""
@@ -136,33 +121,6 @@ def main():
         """
     )
     con.execute("drop table affiliation")
-
-    summary["org_raw"] = keys(con, "org_raw", "org_keys")
-    canonical(
-        con,
-        "org_raw",
-        "org_keys",
-        "org_names",
-        [],
-        "coalesce(list_sort(list(distinct country) filter (where country is not null)), []) as countries",
-        "countries",
-        "mentions desc, canonical",
-    )
-    summary["org_names"] = write(
-        con,
-        "select id, canonical, text, mentions, countries from org_names order by id",
-        args.out / "org_names.parquet",
-    )
-    summary["org_name_map"] = write(
-        con,
-        """
-        select r.raw, r.country, n.id as org_id, r.mentions::UBIGINT as mentions
-        from org_raw as r join org_keys using (raw) join org_names as n using (canonical)
-        order by org_id, raw, country
-        """,
-        args.out / "org_name_map.parquet",
-    )
-    con.execute("drop table org_raw; drop table org_keys; drop table org_names")
 
     summary["role_raw"] = keys(con, "role_raw", "role_keys")
     canonical(
@@ -220,34 +178,6 @@ def main():
         "drop table department_raw; drop table department_keys; drop table departments"
     )
 
-    con.execute(
-        f"create table ror_raw as select ror, name as raw, kind, lang from read_parquet('{args.ror}/ror_names.parquet') where name is not null"
-    )
-    summary["ror_raw"] = keys(con, "ror_raw", "ror_keys")
-    summary["ror_names"] = write(
-        con,
-        f"""
-        with grouped as (
-            select ror, canonical,
-                arg_min(raw, ({KIND_ORDER}, raw)) as text,
-                list_sort(list(distinct kind)) as kinds,
-                coalesce(list_sort(list(distinct lang) filter (where lang is not null)), []) as langs
-            from ror_raw join ror_keys using (raw)
-            group by all
-        ),
-        located as (
-            select ror, list_sort(list(distinct country_code)) as countries
-            from read_parquet('{args.ror}/ror_locations.parquet')
-            where country_code is not null
-            group by all
-        )
-        select (row_number() over (order by ror, canonical) - 1)::UINTEGER as id,
-            ror, canonical, text, kinds, langs, coalesce(countries, []) as countries
-        from grouped left join located using (ror)
-        order by id
-        """,
-        args.out / "ror_names.parquet",
-    )
     con.close()
     shutil.rmtree(spill, ignore_errors=True)
     print(json.dumps(summary, indent=2))
