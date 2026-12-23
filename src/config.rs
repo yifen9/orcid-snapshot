@@ -18,6 +18,8 @@ pub struct Config {
     pub align: Option<Align>,
     #[serde(default)]
     pub matcher: Option<Matcher>,
+    #[serde(default)]
+    pub package: Option<Package>,
     #[serde(skip)]
     pub sha256: String,
 }
@@ -52,7 +54,7 @@ pub struct OpenAlex {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Align {
-    pub embed: PathBuf,
+    pub dir: PathBuf,
     #[serde(default)]
     pub residuals: Vec<String>,
 }
@@ -62,6 +64,12 @@ pub struct Align {
 pub struct Matcher {
     pub dir: PathBuf,
     pub repo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub dir: PathBuf,
 }
 
 fn home(path: &Path) -> PathBuf {
@@ -142,8 +150,23 @@ impl Config {
         self.openalex_root().join(&self.openalex.release)
     }
 
-    pub fn align_dir(&self) -> PathBuf {
-        self.out_dir().join("align")
+    pub fn align_dir(&self) -> Result<PathBuf> {
+        self.align
+            .as_ref()
+            .map(|a| self.out_dir().join(&a.dir))
+            .context("the config has no [align] section")
+    }
+
+    pub fn package_dir(&self, sample: bool) -> Result<PathBuf> {
+        let p = self
+            .package
+            .as_ref()
+            .context("the config has no [package] section")?;
+        let mut name = p.dir.as_os_str().to_os_string();
+        if sample {
+            name.push("-sample");
+        }
+        Ok(self.root().join("release").join(name))
     }
 
     pub fn institutions_path(&self) -> PathBuf {
@@ -155,22 +178,6 @@ impl Config {
             .get(..4)
             .and_then(|y| y.parse().ok())
             .with_context(|| format!("release {} does not start with a year", self.release))
-    }
-
-    pub fn embed_dir(&self) -> Option<PathBuf> {
-        self.align.as_ref().map(|a| home(&a.embed))
-    }
-
-    pub fn names_path(&self) -> PathBuf {
-        self.embed_dir()
-            .map(|d| d.join("inputs/org_name_map.parquet"))
-            .unwrap_or_default()
-    }
-
-    pub fn neighbours_path(&self) -> PathBuf {
-        self.embed_dir()
-            .map(|d| d.join("outputs/full/org_neighbours.parquet"))
-            .unwrap_or_default()
     }
 
     pub fn residuals(&self) -> Vec<String> {

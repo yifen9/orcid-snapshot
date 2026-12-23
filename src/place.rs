@@ -1084,7 +1084,7 @@ pub fn run(o: &Options) -> Result<()> {
         *t = Instant::now();
     };
     let ror = Ror::load(&o.ror)?;
-    let mentions = mention::load(&o.snapshot, &ror, &HashMap::new(), |s| log.line(s))?;
+    let mentions = mention::load(&o.snapshot, &ror, None, |s| log.line(s))?;
     let selected: Vec<bool> = match &o.keys {
         Some(p) => mention::selection(p, &mentions)?,
         None => vec![true; mentions.rows.len()],
@@ -1489,7 +1489,6 @@ mod tests {
             rows,
             strings,
             ids: Strings::new(),
-            forms: vec![(a, us)],
             owns,
             odd_orcids: Vec::new(),
         };

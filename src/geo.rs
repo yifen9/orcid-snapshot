@@ -50,10 +50,6 @@ impl Strings {
     pub fn text(&self, id: u32) -> &str {
         &self.list[id as usize]
     }
-
-    pub fn len(&self) -> usize {
-        self.list.len()
-    }
 }
 
 pub fn real_name(language: Option<&str>) -> bool {
@@ -257,10 +253,6 @@ impl Gazetteer {
             v.dedup();
         }
         Ok(g)
-    }
-
-    pub fn admin_of(&self, geonameid: u32) -> u32 {
-        self.index(geonameid).map_or(NONE, |p| self.admin1[p])
     }
 
     pub fn names_of(&self, geonameid: u32) -> &[u32] {

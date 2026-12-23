@@ -1,7 +1,8 @@
 use crate::io::Log;
 use crate::mention::TABLES;
-use crate::table::{Writer, lists, parts, scan, strs, text_at, texts, u32s, u64s};
+use crate::table::{Writer, lists, parts, scan, strs, text_at, texts, u32s, u64s, values};
 use anyhow::{Context, Result, bail};
+use arrow_array::types::UInt32Type;
 use arrow_array::{Array, RecordBatch, StringArray, StructArray};
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -62,6 +63,47 @@ pub fn text(parts: [Option<&str>; 4], countries: &Countries) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join(SEPARATOR)
+}
+
+pub struct Index {
+    countries: Countries,
+    ids: HashMap<String, u32>,
+}
+
+impl Index {
+    pub fn load(path: &Path, ror: &Path) -> Result<Self> {
+        let mut ids: HashMap<String, u32> = HashMap::new();
+        scan(path, &["id", "text"], |b| {
+            let id = values::<UInt32Type>(b, "id")?;
+            let text = texts(b, "text")?;
+            for r in 0..b.num_rows() {
+                let next = u32::try_from(ids.len()).context("more than 2^32 texts")?;
+                if id.value(r) != next || ids.insert(text.value(r).to_owned(), next).is_some() {
+                    bail!(
+                        "row {next} of {} is not a new text with id {next}",
+                        path.display()
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            countries: countries(ror)?,
+            ids,
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn id(&self, parts: [Option<&str>; 4]) -> Result<u32> {
+        let t = text(parts, &self.countries);
+        self.ids
+            .get(&t)
+            .copied()
+            .with_context(|| format!("the mention text {t:?} has no row in texts.parquet"))
+    }
 }
 
 fn columns(arrays: [&StringArray; 4], row: usize) -> [Option<&str>; 4] {

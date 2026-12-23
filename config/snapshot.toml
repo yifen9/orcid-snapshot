@@ -32,16 +32,7 @@ dir = "matcher"
 repo = "yifen9/orcid-snapshot-matcher"
 
 [align]
-embed = "~/Documents/data/orcid/embed/bge-m3/v2"
-residuals = [
-  "clarivate plc (GB): 6,326,666 mentions without an own id; ROR has Clarivate only in US (04fce1c40), listed for every mention at mean p below 0.001, so the mention goes to none (mean p_none 1.000)",
-  "elsevier inc (US): RINGGOLD 5993 on 4,463,363 of its 8,477,154 mentions crosswalks through Wikidata to Newcastle City Council (00ftam505); the crosswalk entry stays, the id's rho is 0.015 and its trust w 0.000, and labelled and unlabelled mentions alike go to none (mean p_none 1.000), RELX Group (05k2n4n22) below 0.001",
-  "secretaria municipal de educacao (BR): one name for every municipality's education office; only Sao Paulo's (00pjedz72) is in ROR, and the 2,218 mentions without an own id put mean p 0.313 on it (0.323 internal) and 0.372 on none",
-  "university of maryland (US), city baltimore: the 120 mentions without an own id and the 113 with one go to College Park (047s2c258, mean p 0.639 and 0.671) rather than Baltimore (04rq5mt64, 0.239 and 0.247, 0.000 internal); FUNDREF 100008510 of University System of Maryland (01r0c1p88) has rho 0.016 and trust w 0.001, and its 3,118 holders go to College Park at mean p 0.944",
-  "national institute of technology (IN): Maulana Azad National Institute of Technology (026vtd268) is the top of 76% of the 722 mentions without an own id and 83% of the 1,143 with one (mean p 0.753 and 0.723, 0.987 and 0.969 internal); the RINGGOLD labels of Calicut (602, rho 0.457) and Durgapur (293) get trust w 0.101 and 0.115 and go to it, Silchar's (164) keeps its record at w 0.989",
-  "faculty opinions (GB): 14,928 of its 14,929 labelled mentions carry GRID grid.466681.b of Faculty of 1000 (019tc7185, rho 0.125, w 0.004) and sit at mean p 0.460 for Faculty Opinions (00qpxe165) and p_none 0.331; the internal model puts Royal College of Radiologists (053e6gh17) on top at mean p 0.983",
-  "marsden fund (NZ): its FUNDREF id 501100009193 crosswalks to Royal Society Te Aparangi (04tajb587), which administers it; rho 0.016, trust w 0.000, mean p 0.001 and p_none 0.998 over 3,615 mentions",
-  "Spanish and Italian ministry forms: 2,103 mentions with an exact-name or cosine >= 0.9 candidate and a city match stay at p_none above 1/2 (ES 2,093 of 26,859, IT 10 of 5,194), the largest ministerio de educacion y ciencia (ES), 1,538 mentions at mean p_none 0.861",
-  "the british psychological society (GB): 4,780 peer-review mentions, 3,464 with its unmapped RINGGOLD id 9638, go to none at mean p_none 1.000 although ROR has it under the exact name (0248jkv14)",
-  "universidade de lisboa faculdade de ciencias (PT): the 3,040 affiliation mentions with the unmapped RINGGOLD id 111161 and the 272 without an id go to Centro de Filosofia das Ciencias (00n1yyc49) at mean p 0.859 and 0.806 rather than University of Lisbon (01c27hj86)",
-]
+dir = "align.2"
+
+[package]
+dir = "2026-10.2"

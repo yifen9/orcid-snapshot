@@ -177,6 +177,7 @@ def fetch(repo, args):
                 raise SystemExit(
                     f"{n} comes from {meta['input']} at {meta['revision']}"
                 )
+            (staging / f"{stem}.json").rename(target.with_suffix(".json"))
             (staging / n).rename(target)
         table = pq.read_table(target)
         ids = table.column("id").to_numpy()

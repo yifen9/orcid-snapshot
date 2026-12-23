@@ -61,17 +61,14 @@ struct PackageArgs {
 fn package_run(args: PackageArgs) -> Result<pack::Run> {
     let config = Config::load(&args.config, args.release)?;
     pool(&config, args.threads)?;
-    let out = args.out.unwrap_or_else(|| {
-        config.root().join("release").join(if args.sample {
-            format!("{}-sample", config.release)
-        } else {
-            config.release.clone()
-        })
-    });
+    let out = match args.out {
+        Some(d) => d,
+        None => config.package_dir(args.sample)?,
+    };
     Ok(pack::Run {
         release: config.release.clone(),
         source: config.out_dir(),
-        align: config.align_dir(),
+        align: config.align_dir()?,
         union: config.evidence_dir().join("union"),
         roots: vec![config.root(), config.openalex_root()],
         out,
@@ -271,27 +268,24 @@ fn main() -> Result<()> {
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
-            let log = match &out {
-                Some(d) => d.join("align-org.log"),
-                None => config.log_path("align-org"),
+            let out = match out {
+                Some(d) => d,
+                None => config.align_dir()?,
             };
+            let matcher = config.matcher_dir()?;
             align::run(&align::Options {
                 snapshot: config.out_dir(),
                 ror: config
                     .ref_dir()
                     .join(format!("ror-{}", config.reference.ror_version)),
-                geonames: config
-                    .ref_dir()
-                    .join(format!("geonames-{}", config.reference.geonames_date)),
-                evidence: config.evidence_dir(),
-                names: config.names_path(),
-                neighbours: config.neighbours_path(),
-                out: out.unwrap_or_else(|| config.align_dir()),
+                texts: matcher.join("texts.parquet"),
+                scores: matcher.join("scores"),
+                log: out.join("align-org.log"),
+                out,
                 keys,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 residuals: config.residuals(),
-                log,
             })
         }
         Command::AlignPlace {
@@ -304,8 +298,11 @@ fn main() -> Result<()> {
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
-            let out = out.unwrap_or_else(|| config.align_dir());
-            let log = if out == config.align_dir() {
+            let out = match out {
+                Some(d) => d,
+                None => config.align_dir()?,
+            };
+            let log = if out == config.align_dir()? {
                 config.log_path("align-place")
             } else {
                 out.join("align-place.log")
@@ -341,7 +338,7 @@ fn main() -> Result<()> {
                 snapshot: config.out_dir(),
                 union: config.evidence_dir().join("union"),
                 embed: embed.unwrap_or_else(|| config.root().join("embed/bge-m3/v2")),
-                out: config.align_dir(),
+                out: config.align_dir()?,
                 release: config.release_year()?,
                 release_name: config.release.clone(),
                 log: config.log_path("align-role"),
@@ -364,7 +361,10 @@ fn main() -> Result<()> {
         } => {
             let config = Config::load(&config, release)?;
             pool(&config, threads)?;
-            let out = out.unwrap_or_else(|| config.align_dir());
+            let out = match out {
+                Some(d) => d,
+                None => config.align_dir()?,
+            };
             topic::run(&topic::Options {
                 affiliations: config.out_dir().join("affiliations"),
                 union: config.evidence_dir().join("union"),
@@ -372,7 +372,10 @@ fn main() -> Result<()> {
                 fields: config.snapshot_dir().join("fields.parquet"),
                 embed: embed
                     .unwrap_or_else(|| config.root().join("embed").join("bge-m3").join("v2")),
-                org: org.unwrap_or_else(|| config.align_dir()),
+                org: match org {
+                    Some(d) => d,
+                    None => config.align_dir()?,
+                },
                 spill: spill.unwrap_or_else(|| out.join(".topic-spill")),
                 out,
                 hide,

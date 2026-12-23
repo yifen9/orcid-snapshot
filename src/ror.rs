@@ -49,13 +49,6 @@ pub fn source_index(source: &str) -> Option<usize> {
         .position(|s| s.eq_ignore_ascii_case(source.trim()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NameHit {
-    pub ror: u32,
-    pub kind: u8,
-    pub via_successor: bool,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
     pub status: u8,
@@ -74,7 +67,6 @@ pub struct Ror {
     pub countries: Vec<Vec<u16>>,
     pub related: Vec<Vec<u32>>,
     pub crosswalk: HashMap<(u8, String), Vec<u32>>,
-    pub names: HashMap<String, Vec<(u16, NameHit)>>,
 }
 
 impl Ror {
@@ -275,54 +267,7 @@ impl Ror {
             v.dedup();
         }
         ror.crosswalk = walk;
-        let mut names: HashMap<String, Vec<(u16, NameHit)>> = HashMap::new();
-        scan(
-            &dir.join("ror_names.parquet"),
-            &["ror", "name_norm", "kind"],
-            |b| {
-                let id = texts(b, "ror")?;
-                let name = texts(b, "name_norm")?;
-                let kind = texts(b, "kind")?;
-                for r in 0..b.num_rows() {
-                    let text = name.value(r);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let Some(k) = KINDS.iter().position(|x| *x == kind.value(r)) else {
-                        continue;
-                    };
-                    let idx = ror.index(id.value(r)).context("unknown ROR in names")?;
-                    let (targets, via) = ror.targets(idx);
-                    let entry = names.entry(text.to_owned()).or_default();
-                    for &cc in &countries[idx as usize] {
-                        for &t in &targets {
-                            entry.push((
-                                cc,
-                                NameHit {
-                                    ror: t,
-                                    kind: k as u8 + 1,
-                                    via_successor: via,
-                                },
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        for v in names.values_mut() {
-            v.sort_unstable_by_key(|(cc, h)| (*cc, h.ror, h.via_successor, h.kind));
-            v.dedup_by(|a, b| a.0 == b.0 && a.1.ror == b.1.ror);
-        }
-        ror.names = names;
         ror.countries = countries;
         Ok(ror)
-    }
-
-    pub fn name_hits(&self, name: &str, cc: u16) -> Vec<NameHit> {
-        self.names
-            .get(name)
-            .map(|v| v.iter().filter(|x| x.0 == cc).map(|x| x.1).collect())
-            .unwrap_or_default()
     }
 }
