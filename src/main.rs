@@ -8,6 +8,7 @@ mod fit;
 mod geo;
 mod io;
 mod logit;
+mod matcher;
 mod mention;
 mod mlp;
 mod norm;
@@ -182,6 +183,16 @@ enum Command {
         hide: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
         sample_shift: u32,
+    },
+    MatcherTexts {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     Package(PackageArgs),
     VerifyPackage(PackageArgs),
@@ -368,6 +379,26 @@ fn main() -> Result<()> {
                 release: config.release_year()?,
                 sample_shift,
                 log: config.log_path("align-topic"),
+            })
+        }
+        Command::MatcherTexts {
+            config,
+            release,
+            threads,
+            out,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            matcher::run(&matcher::Options {
+                snapshot: config.out_dir(),
+                ror: config
+                    .ref_dir()
+                    .join(format!("ror-{}", config.reference.ror_version)),
+                out: match out {
+                    Some(p) => p,
+                    None => config.matcher_dir()?.join("texts.parquet"),
+                },
+                log: config.log_path("matcher-texts"),
             })
         }
         Command::Package(args) => pack::package(&package_run(args)?),

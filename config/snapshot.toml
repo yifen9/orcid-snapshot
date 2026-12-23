@@ -27,6 +27,10 @@ ringgold = "~/Documents/data/wikidata/ringgold-ror-2026-12-06.csv"
 root = "~/Documents/data/openalex"
 release = "2026-10-14"
 
+[matcher]
+dir = "matcher"
+repo = "yifen9/orcid-snapshot-matcher"
+
 [align]
 embed = "~/Documents/data/orcid/embed/bge-m3/v2"
 residuals = [

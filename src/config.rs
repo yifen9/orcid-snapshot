@@ -16,6 +16,8 @@ pub struct Config {
     pub openalex: OpenAlex,
     #[serde(default)]
     pub align: Option<Align>,
+    #[serde(default)]
+    pub matcher: Option<Matcher>,
     #[serde(skip)]
     pub sha256: String,
 }
@@ -53,6 +55,13 @@ pub struct Align {
     pub embed: PathBuf,
     #[serde(default)]
     pub residuals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Matcher {
+    pub dir: PathBuf,
+    pub repo: String,
 }
 
 fn home(path: &Path) -> PathBuf {
@@ -169,6 +178,13 @@ impl Config {
             .as_ref()
             .map(|a| a.residuals.clone())
             .unwrap_or_default()
+    }
+
+    pub fn matcher_dir(&self) -> Result<PathBuf> {
+        self.matcher
+            .as_ref()
+            .map(|m| self.out_dir().join(&m.dir))
+            .context("the config has no [matcher] section")
     }
 
     pub fn evidence_dir(&self) -> PathBuf {

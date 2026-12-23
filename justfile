@@ -44,6 +44,9 @@ align *args:
     just align-role {{args}}
     just align-topic {{args}}
 
+matcher-texts *args:
+    cargo run --release --locked --quiet -- matcher-texts {{args}}
+
 package *args:
     cargo run --release --locked --quiet -- package {{args}}
 
