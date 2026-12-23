@@ -1,5 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+token := "~/Documents/data/huggingface-token"
+
 default:
     @just --list
 
@@ -46,6 +48,12 @@ align *args:
 
 matcher-texts *args:
     cargo run --release --locked --quiet -- matcher-texts {{args}}
+
+matcher *args:
+    HF_TOKEN="$(cat {{token}})" HF_HUB_DISABLE_PROGRESS_BARS=1 uv run jobs/matcher_ctl.py {{args}}
+
+matcher-fetch *args:
+    HF_TOKEN="$(cat {{token}})" HF_HUB_DISABLE_PROGRESS_BARS=1 uv run jobs/matcher_ctl.py fetch {{args}}
 
 package *args:
     cargo run --release --locked --quiet -- package {{args}}
