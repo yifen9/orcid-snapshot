@@ -1,6 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 token := "~/Documents/data/huggingface-token"
+matcher_install := "~/Documents/data/scholar-orcid/openalex-matcher"
 
 default:
     @just --list
@@ -48,6 +49,12 @@ align *args:
 
 matcher-texts *args:
     cargo run --release --locked --quiet -- matcher-texts {{args}}
+
+matcher-pairs *args:
+    cargo run --release --locked --quiet -- matcher-pairs {{args}}
+
+matcher-score-pairs *args:
+    PYTHONHASHSEED=0 HF_HOME={{matcher_install}}/hf HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 {{matcher_install}}/venv/bin/python jobs/matcher.py --step pairs --local {{matcher_install}} {{args}}
 
 matcher *args:
     HF_TOKEN="$(cat {{token}})" HF_HUB_DISABLE_PROGRESS_BARS=1 uv run jobs/matcher_ctl.py {{args}}

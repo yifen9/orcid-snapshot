@@ -24,6 +24,7 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,11 +48,13 @@ BASE = "intfloat/multilingual-e5-base"
 BASE_REVISION = "d128750597153bb5987e10b1c3493a34e5a4502a"
 IGNORE = ["onnx/*", "openvino/*", "*.bin", "*.onnx", "*.h5", "*.msgpack"]
 STEPS = ("lex2", "score")
+PAIRS = "pairs"
 GENERATORS = ["lex2", "dense_me5b_chunks"]
 EMPTY = ["neighbour", "top5"]
 CHOOSER = "chooser_student.json"
 DEVICE = "cuda:0"
 PART = 1 << 14
+PAIR_PART = 1 << 12
 LEX_TASK = 1 << 5
 CHOOSER_TASK = 1 << 8
 STUDENT_BATCH = 1 << 9
@@ -98,6 +101,10 @@ def install():
         t.extractall(WORK / "source", filter="data")
     (top,) = (WORK / "source").iterdir()
     top.rename(repo)
+    return check_repo(repo)
+
+
+def check_repo(repo):
     manifest = json.loads((repo / "models/MANIFEST.json").read_text())
     for name, entry in manifest["files"].items():
         if "sha256" in entry and sha256(repo / "models" / name) != entry["sha256"]:
@@ -114,9 +121,13 @@ def install_student():
     with tarfile.open(tarball) as t:
         t.extractall(WORK, filter="data")
     tarball.unlink()
-    if sha256(WORK / "student_model/model.pt") != MODEL_SHA256:
+    return check_student(WORK / "student_model")
+
+
+def check_student(directory):
+    if sha256(directory / "model.pt") != MODEL_SHA256:
         raise SystemExit("model.pt has the wrong sha256")
-    return WORK / "student_model"
+    return directory
 
 
 def cpus():
@@ -293,8 +304,8 @@ class Uploads:
         raise RuntimeError(f"could not upload parts {self.pending}")
 
 
-def setup():
-    repo = install()
+def setup(repo=None):
+    repo = repo or install()
     from matcher import candidates as cg
     from matcher.retrieve import Index
 
@@ -445,19 +456,145 @@ def score_step(api, args, ids, texts, todo, span, present):
     pool.join()
 
 
+def matcher_dir(args):
+    if args.dir:
+        return Path(args.dir).expanduser()
+    raw = tomllib.loads(Path(args.config).read_text())
+    return Path(raw["root"]).expanduser() / raw["release"] / raw["matcher"]["dir"]
+
+
+def atomic(path, write, value):
+    temporary = path.with_name(path.name + ".tmp")
+    write(value, temporary)
+    temporary.replace(path)
+
+
+def pair_path(out, j):
+    return out / f"{j * PAIR_PART:08d}.parquet"
+
+
+def pairs_step(args):
+    directory = matcher_dir(args)
+    source = directory / "pairs.parquet"
+    texts_path = (
+        Path(args.texts).expanduser() if args.texts else directory / "texts.parquet"
+    )
+    out = directory / "pairs"
+    out.mkdir(exist_ok=True)
+    data = pq.read_table(source, columns=["text_id", "text", "record", "rors"])
+    rows = data.num_rows
+    count = -(-rows // PAIR_PART)
+    todo = [j for j in range(count) if not pair_path(out, j).exists()]
+    log(f"{PAIRS}: {rows:,} pairs in {source}, {count} parts, {len(todo)} to do")
+    if not todo:
+        return
+    import torch
+    import transformers
+
+    torch.set_num_threads(args.threads)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    local = Path(args.local).expanduser()
+    _, cards = setup(check_repo(local / "repo"))
+    from matcher import student
+
+    base = snapshot_download(BASE, revision=BASE_REVISION, ignore_patterns=IGNORE)
+    model = student.load(str(check_student(local / "student_model")), base)
+    ix = STATE["ix"]
+    byror = {}
+    for i, ror in ror_map(cards).items():
+        if ror and i in ix.inst:
+            byror.setdefault(ror.strip().lower(), []).append(i)
+    meta = {
+        "pairs_sha256": sha256(source),
+        "texts_sha256": sha256(texts_path),
+        "repo_commit": COMMIT,
+        "model_pt_sha256": MODEL_SHA256,
+        "base_model": BASE,
+        "base_revision": BASE_REVISION,
+        "device": str(model[2]),
+        "dtype": "bfloat16 autocast" if model[2].type == "cuda" else "float32",
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "threads": args.threads,
+        "pythonhashseed": os.environ["PYTHONHASHSEED"],
+        "pairs": rows,
+    }
+    log(
+        f"matcher {COMMIT} checked, student on {meta['device']}, {len(byror):,} ROR ids"
+    )
+    ids = data.column("text_id").to_pylist()
+    strings = [t or "" for t in data.column("text").to_pylist()]
+    records = data.column("record").to_pylist()
+    rors = data.column("rors").to_pylist()
+    for j in todo:
+        start = time.time()
+        span = range(j * PAIR_PART, min((j + 1) * PAIR_PART, rows))
+        found = [
+            sorted({i for r in rors[k] for i in byror.get(r.strip().lower(), [])})
+            for k in span
+        ]
+        triples = [
+            (k, strings[k], i)
+            for k, insts in zip(span, found, strict=True)
+            for i in insts
+        ]
+        p = student.p_for(model, ix, triples, workers=LOADERS) if triples else {}
+        scores = [
+            max((p[(k, i)] for i in insts), default=None)
+            for k, insts in zip(span, found, strict=True)
+        ]
+        table = pa.table(
+            {
+                "text_id": pa.array(ids[span.start : span.stop], pa.uint32()),
+                "record": pa.array(records[span.start : span.stop], pa.string()),
+                "student": pa.array(scores, pa.float64()),
+            }
+        )
+        clock = {
+            "start": span.start,
+            "rows": len(span),
+            "institution_pairs": len(triples),
+            "unknown": sum(x is None for x in scores),
+            "seconds": time.time() - start,
+        }
+        target = pair_path(out, j)
+        text = json.dumps({**meta, **clock}, indent=1) + "\n"
+        atomic(target.with_suffix(".json"), lambda v, t: t.write_text(v), text)
+        atomic(target, lambda v, t: pq.write_table(v, t, compression="zstd"), table)
+        log(f"pairs part {j}: {json.dumps({k: round(v, 3) for k, v in clock.items()})}")
+
+
 def main():
     STATE["t0"] = time.time()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--step", required=True, choices=STEPS)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--input", required=True)
-    parser.add_argument("--run", required=True)
+    parser.add_argument("--step", required=True, choices=(*STEPS, PAIRS))
+    parser.add_argument("--repo")
+    parser.add_argument("--revision")
+    parser.add_argument("--input")
+    parser.add_argument("--run")
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--local")
+    parser.add_argument("--dir")
+    parser.add_argument("--texts")
+    parser.add_argument(
+        "--config",
+        default=str(Path(__file__).resolve().parent.parent / "config/snapshot.toml"),
+    )
+    parser.add_argument("--threads", type=int, default=cpus())
     args = parser.parse_args()
     if os.environ.get("PYTHONHASHSEED") != "0":
         raise SystemExit("PYTHONHASHSEED must be 0")
+    if args.step == PAIRS:
+        if not args.local:
+            parser.error("--step pairs needs --local")
+        pairs_step(args)
+        log("done")
+        return
+    absent = [n for n in ("repo", "revision", "input", "run") if not getattr(args, n)]
+    if absent:
+        parser.error(f"--step {args.step} needs --{', --'.join(absent)}")
     shutil.rmtree(WORK, ignore_errors=True)
     (WORK / "out").mkdir(parents=True)
     api = HfApi()

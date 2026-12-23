@@ -191,6 +191,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    MatcherPairs {
+        #[arg(long, default_value = "config/snapshot.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     Package(PackageArgs),
     VerifyPackage(PackageArgs),
 }
@@ -280,6 +288,8 @@ fn main() -> Result<()> {
                     .join(format!("ror-{}", config.reference.ror_version)),
                 texts: matcher.join("texts.parquet"),
                 scores: matcher.join("scores"),
+                pairs: matcher.join("pairs.parquet"),
+                pair_scores: matcher.join("pairs"),
                 log: out.join("align-org.log"),
                 out,
                 keys,
@@ -398,6 +408,25 @@ fn main() -> Result<()> {
                     None => config.matcher_dir()?.join("texts.parquet"),
                 },
                 log: config.log_path("matcher-texts"),
+            })
+        }
+        Command::MatcherPairs {
+            config,
+            release,
+            threads,
+        } => {
+            let config = Config::load(&config, release)?;
+            pool(&config, threads)?;
+            let matcher = config.matcher_dir()?;
+            align::pairs_run(&align::PairOptions {
+                snapshot: config.out_dir(),
+                ror: config
+                    .ref_dir()
+                    .join(format!("ror-{}", config.reference.ror_version)),
+                texts: matcher.join("texts.parquet"),
+                scores: matcher.join("scores"),
+                out: matcher.join("pairs.parquet"),
+                log: config.log_path("matcher-pairs"),
             })
         }
         Command::Package(args) => pack::package(&package_run(args)?),
