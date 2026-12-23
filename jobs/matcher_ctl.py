@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ import matcher as job
 IMAGE = "ghcr.io/astral-sh/uv:python3.12-bookworm"
 LIVE = {"RUNNING", "SCHEDULING"}
 LISTS = ("inst", "ror", "student", "score")
+STREAMS = 8
 
 
 class Repo:
@@ -176,21 +178,28 @@ def fetch(repo, args):
     scores = repo.dir / "scores"
     staging = repo.dir / ".fetch"
     scores.mkdir(parents=True, exist_ok=True)
-    missing = []
-    for j in parts(texts, 0, 1):
-        n = name(args.run, "score", j)
-        target = scores / f"{j * job.PART:08d}.parquet"
+    wanted = [
+        (j, name(args.run, "score", j), scores / f"{j * job.PART:08d}.parquet")
+        for j in parts(texts, 0, 1)
+    ]
+    absent = [(n, target) for _, n, target in wanted if not target.exists()]
+    missing = [n for n, _ in absent if n not in present]
+
+    def pull(item):
+        n, target = item
+        stem = n.removesuffix(".parquet")
+        for suffix in (".json", ".parquet"):
+            hf_hub_download(
+                repo.repo, stem + suffix, repo_type="dataset", local_dir=staging
+            )
+        (staging / f"{stem}.json").rename(target.with_suffix(".json"))
+        (staging / n).rename(target)
+
+    with ThreadPoolExecutor(STREAMS) as pool:
+        list(pool.map(pull, [x for x in absent if x[0] in present]))
+    for j, _, target in wanted:
         if not target.exists():
-            if n not in present:
-                missing.append(n)
-                continue
-            stem = n.removesuffix(".parquet")
-            for suffix in (".json", ".parquet"):
-                hf_hub_download(
-                    repo.repo, stem + suffix, repo_type="dataset", local_dir=staging
-                )
-            (staging / f"{stem}.json").rename(target.with_suffix(".json"))
-            (staging / n).rename(target)
+            continue
         meta = json.loads(target.with_suffix(".json").read_text())
         source = (meta["revision"], meta["input"], meta["texts_sha256"])
         if source != (plan["revision"], plan["input"], digest):
