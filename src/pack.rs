@@ -223,6 +223,7 @@ pub fn peak() -> String {
 
 pub struct Run {
     pub release: String,
+    pub version: String,
     pub source: PathBuf,
     pub align: PathBuf,
     pub union: PathBuf,
@@ -331,6 +332,7 @@ fn schema(r: &Run) -> Result<()> {
         &r.out.join("schema.json"),
         &json!({
             "release": r.release,
+            "version": r.version,
             "tool": format!("orcid-snapshot package {}", env!("GIT_REV")),
             "sample": if r.sample {
                 json!(format!("persons whose ORCID code c has splitmix64(c) >> {} = 0 (1 in {}), with every row keyed by them; in the extraction part the dictionaries and url templates are built from the sample and the copied files describe the whole extraction; in the alignment part role_forms, role_form_values, role_membership, role_clusters, the models, work_topics and the union summary are whole, while ror, role_bin_vectors and union_works hold only what the sampled persons use", 64 - SAMPLE_BITS, 1u64 << SAMPLE_BITS))

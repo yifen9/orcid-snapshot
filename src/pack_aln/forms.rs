@@ -271,19 +271,19 @@ pub fn pack(o: &Options, log: &Log) -> Result<Value> {
         if !dst.exists() {
             copy_zstd(o, &o.align.join(&name), &dst, 19)?;
         }
-        models.push(json!({"file": format!("{name}.zst"), "source": format!("align/{name}"), "bytes": std::fs::metadata(&dst)?.len(), "decode": format!("zstd decompression gives the source bytes, except that {}", crate::pack::portable_rule(&o.roots))}));
+        models.push(json!({"file": format!("{name}.zst"), "source": aligned(o, &name), "bytes": std::fs::metadata(&dst)?.len(), "decode": format!("zstd decompression gives the source bytes, except that {}", crate::pack::portable_rule(&o.roots))}));
     }
     Ok(json!([
-        doc("role_forms", "align/role_forms.parquet (form columns)", &[written(&fpath)?], &fc, BIG,
+        doc("role_forms", &format!("{} (form columns)", aligned(o, "role_forms.parquet")), &[written(&fpath)?], &fc, BIG,
             "one row per form; the form's source rows are its 8 bins of each measure of conventions.measures_by_section[section] in that order",
             json!({})),
-        doc("role_form_values", "align/role_forms.parquet (count, p)", &[written(&vpath)?], &vc, HUGE,
+        doc("role_form_values", &format!("{} (count, p)", aligned(o, "role_forms.parquet")), &[written(&vpath)?], &vc, HUGE,
             "no key columns: rows follow role_forms, 8 * len(measures_by_section[section]) per form, measure-major then bin 0..7; role_id, section, text, mentions, labelled repeat the form's",
             json!({})),
-        doc("role_membership", "align/role_membership.parquet", &[written(&mpath)?], &mc, BIG,
+        doc("role_membership", &aligned(o, "role_membership.parquet"), &[written(&mpath)?], &mc, BIG,
             "no key columns: row r belongs to role_forms row r // 16 with cluster r % 16; role_id and section are that form's",
             json!({"clusters_per_form": CLUSTERS})),
-        doc("role_clusters", "align/role_clusters.parquet", &[written(&cpath)?], &cc, BIG, "as in the source", json!({})),
+        doc("role_clusters", &aligned(o, "role_clusters.parquet"), &[written(&cpath)?], &cc, BIG, "as in the source", json!({})),
         {"table": "models", "files": models},
     ]))
 }
@@ -296,11 +296,12 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let fnames: Vec<&str> = FORM_SRC[..5].to_vec();
     let mut forms = Reader::new(vec![file_path(&o.out, "role_forms")], &fnames)?;
     let mut values = Reader::new(vec![file_path(&o.out, "role_form_values")], &["count", "p"])?;
-    covered(&mut fr, &[src(o, "role_forms")], &FORM_SRC)?;
+    covered(&mut fr, &[src(o, "role_forms")], &FORM_SRC, &[])?;
     covered(
         &mut mr,
         &[src(o, "role_membership")],
         &["role_id", "section", "cluster", "p"],
+        &[],
     )?;
     let mut parser = Parser::default();
     let mut keys: Vec<(Option<u32>, String)> = Vec::new();
@@ -382,7 +383,7 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
     mr.within("sum_p", "|sum - 1| <= 2^-12", msums, SUM);
     let cc = cluster_cols();
     let names: Vec<&str> = cc.iter().map(|x| x.name.as_str()).collect();
-    covered(&mut cr, &[src(o, "role_clusters")], &names)?;
+    covered(&mut cr, &[src(o, "role_clusters")], &names, &[])?;
     let c = load_all(&[src(o, "role_clusters")], &names)?;
     let pc = load_all(&[file_path(&o.out, "role_clusters")], &names)?;
     cr.source_rows = c.num_rows() as u64;

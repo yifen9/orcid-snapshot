@@ -421,7 +421,7 @@ pub fn pack_topic(o: &Options, log: &Log) -> Result<Value> {
     Ok(json!([
         doc(
             "topic_mentions",
-            "align/topic_mentions.parquet",
+            &aligned(o, "topic_mentions.parquet"),
             &mw,
             &mt.cols,
             BIG,
@@ -430,7 +430,7 @@ pub fn pack_topic(o: &Options, log: &Log) -> Result<Value> {
         ),
         doc(
             "topic_candidates",
-            "align/topic_candidates.parquet",
+            &aligned(o, "topic_candidates.parquet"),
             &cw,
             &ct.cols,
             HUGE,
@@ -721,7 +721,7 @@ pub fn pack_role(o: &Options, log: &Log) -> Result<Value> {
     Ok(json!([
         doc(
             "role_mentions",
-            "align/role_mentions/*.parquet",
+            &aligned(o, "role_mentions/*.parquet"),
             &mw,
             &mt.cols,
             BIG,
@@ -730,7 +730,7 @@ pub fn pack_role(o: &Options, log: &Log) -> Result<Value> {
         ),
         doc(
             "role_bins",
-            "align/role_bins/*.parquet",
+            &aligned(o, "role_bins/*.parquet"),
             &cw,
             &ct.cols,
             BIG,
@@ -739,7 +739,10 @@ pub fn pack_role(o: &Options, log: &Log) -> Result<Value> {
         ),
         doc(
             "role_bin_vectors",
-            "distinct rounded p_internal vectors of align/role_bins",
+            &format!(
+                "distinct rounded p_internal vectors of {}",
+                aligned(o, "role_bins")
+            ),
             &vw,
             &vt.cols,
             BIG,
@@ -840,8 +843,8 @@ fn same_cols(rep: &mut Report, pkg: &RecordBatch, src: &[ArrayRef], names: &[&st
 pub fn verify_topic(o: &Options, log: &Log) -> Result<Vec<Report>> {
     let mut mr = Report::new("topic_mentions");
     let mut cr = Report::new("topic_candidates");
-    covered(&mut mr, &[src(o, "topic_mentions")], &TOPIC_M)?;
-    covered(&mut cr, &[src(o, "topic_candidates")], &TCAND_SRC)?;
+    covered(&mut mr, &[src(o, "topic_mentions")], &TOPIC_M, &[])?;
+    covered(&mut cr, &[src(o, "topic_candidates")], &TCAND_SRC, &[])?;
     let aff_all = package_affiliations(o)?;
     let mut fi_null = 0u64;
     for (s, aff) in aff_all.iter().enumerate() {
@@ -1009,8 +1012,8 @@ pub fn verify_role(o: &Options, log: &Log) -> Result<Vec<Report>> {
         vec![file_path(&o.out, "role_bins")],
         &["measured_bin", "vector"],
     )?;
-    covered(&mut mr, &files, &ROLE_M)?;
-    covered(&mut cr, &parts(&o.align.join("role_bins"))?, &BIN_SRC)?;
+    covered(&mut mr, &files, &ROLE_M, &[])?;
+    covered(&mut cr, &parts(&o.align.join("role_bins"))?, &BIN_SRC, &[])?;
     for (s, aff) in aff_all.iter().enumerate() {
         let m = load_shard(&files, &ROLE_M, s)?;
         let k = tkeys(&m)?;

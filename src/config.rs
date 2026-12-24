@@ -157,14 +157,17 @@ impl Config {
             .context("the config has no [align] section")
     }
 
-    pub fn package_dir(&self, sample: bool) -> Result<PathBuf> {
-        let p = self
-            .package
+    pub fn version(&self) -> Result<String> {
+        self.package
             .as_ref()
-            .context("the config has no [package] section")?;
-        let mut name = p.dir.as_os_str().to_os_string();
+            .map(|p| p.dir.to_string_lossy().into_owned())
+            .context("the config has no [package] section")
+    }
+
+    pub fn package_dir(&self, sample: bool) -> Result<PathBuf> {
+        let mut name = self.version()?;
         if sample {
-            name.push("-sample");
+            name.push_str("-sample");
         }
         Ok(self.root().join("release").join(name))
     }

@@ -756,3 +756,131 @@ fn a_rerun_skips_finished_shards_and_assembles_one_file_with_shard_aligned_row_g
         modified
     );
 }
+
+fn write_parquet(path: &Path, cols: Vec<(&str, ArrayRef)>) {
+    let b = RecordBatch::try_from_iter(cols).unwrap_or_else(|e| panic!("{e}"));
+    let mut w = ArrowWriter::try_new(
+        File::create(path).unwrap_or_else(|e| panic!("{e}")),
+        b.schema(),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    w.write(&b).unwrap_or_else(|e| panic!("{e}"));
+    w.close().unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn texts(v: Vec<Option<&str>>) -> ArrayRef {
+    Arc::new(StringArray::from(v))
+}
+
+#[test]
+fn release_two_organisation_files_pack_and_verify_with_the_matcher_scores_and_without_the_text_id()
+{
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let o = options(dir.path());
+    std::fs::create_dir_all(&o.align).unwrap_or_else(|e| panic!("{e}"));
+    let log = Log::open(&dir.path().join("log")).unwrap_or_else(|e| panic!("{e}"));
+    let (a, b) = ("0000-0002-1825-0097", "0000-0001-5109-3700");
+    let (r1, r2, r3) = (
+        "https://ror.org/01aaaaa01",
+        "https://ror.org/02bbbbb02",
+        "https://ror.org/03ccccc03",
+    );
+    let tiny = 1.0 / (1u64 << 20) as f32;
+    let mut own =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+    own.values().append_value(r1);
+    own.append(true);
+    own.append(true);
+    let both = |x: f32, y: f32| f32a(vec![Some(x), Some(y)]);
+    let labelled = |x: f32| f32a(vec![Some(x), None]);
+    let keys = |n: usize, rows: &[&str]| -> Vec<(&'static str, ArrayRef)> {
+        vec![
+            ("orcid", texts(rows.iter().map(|x| Some(*x)).collect())),
+            ("put_code", u64a((1..=n as u64).map(Some).collect())),
+            ("host_index", u16a(vec![None; n])),
+            ("table", texts(vec![Some("affiliations"); n])),
+        ]
+    };
+    let mut m = keys(2, &[a, b]);
+    m.extend([
+        ("section", texts(vec![Some("employment"); 2])),
+        ("form", texts(vec![Some("univ a"), Some("univ b")])),
+        ("country", texts(vec![Some("IT"), None])),
+        ("city_norm", texts(vec![Some("trento"), Some("")])),
+        ("region_norm", texts(vec![Some(""), Some("")])),
+        ("text_id", u32a(vec![Some(7), Some(9)])),
+        ("disambiguated_id", texts(vec![Some("1234"), None])),
+        ("disambiguation_source", texts(vec![Some("RINGGOLD"), None])),
+        ("own_status", texts(vec![Some("mapped"), Some("absent")])),
+        ("own_rors", Arc::new(own.finish()) as ArrayRef),
+        ("own_reliability", labelled(0.625)),
+        ("own_reliability_internal", labelled(0.625)),
+        ("own_trust", labelled(0.5)),
+        ("own_trust_internal", labelled(0.5)),
+        ("window_start", u16a(vec![Some(2010), None])),
+        ("window_end", u16a(vec![Some(2026), None])),
+        ("undated", boola(vec![Some(false), Some(true)])),
+        ("fold", u8a(vec![Some(3), Some(5)])),
+        ("holdout", boola(vec![Some(false); 2])),
+        ("calibration", boola(vec![Some(false); 2])),
+        ("n_candidates", u8a(vec![Some(3), Some(1)])),
+        ("top_ror", texts(vec![Some(r1), Some(r2)])),
+        ("p_top", both(0.75, 0.5)),
+        ("p_none", both(0.125 - tiny, 0.5)),
+        ("p_other", both(0.0, 0.0)),
+        ("p_none_internal", both(0.125 - tiny, 0.5)),
+        ("p_other_internal", both(0.0, 0.0)),
+        ("p_none_masked", labelled(0.25 - 2.0 * tiny)),
+        ("p_other_masked", labelled(0.0)),
+        ("p_none_masked_internal", labelled(0.25 - 2.0 * tiny)),
+        ("p_other_masked_internal", labelled(0.0)),
+    ]);
+    write_parquet(&o.align.join("org_mentions.parquet"), m);
+    let p = f32a(vec![Some(0.75), Some(0.125), Some(tiny), Some(0.5)]);
+    let masked = f32a(vec![Some(0.5), Some(0.25), Some(2.0 * tiny), None]);
+    let mut c = keys(4, &[a, a, a, b]);
+    c[1].1 = u64a(vec![Some(1), Some(1), Some(1), Some(2)]);
+    c.extend([
+        ("rank", u8a(vec![Some(1), Some(2), Some(3), Some(1)])),
+        ("ror", texts(vec![Some(r1), Some(r2), Some(r3), Some(r2)])),
+        ("p", p.clone()),
+        ("p_internal", p),
+        ("p_masked", masked.clone()),
+        ("p_masked_internal", masked),
+        (
+            "own",
+            boola(vec![Some(true), Some(false), Some(false), Some(false)]),
+        ),
+        (
+            "matcher_chooser",
+            f32a(vec![None, Some(0.375), Some(0.001), Some(0.3)]),
+        ),
+        (
+            "matcher_student",
+            f32a(vec![Some(0.9876), None, Some(0.0123), Some(0.6)]),
+        ),
+    ]);
+    write_parquet(&o.align.join("org_candidates.parquet"), c);
+    write_parquet(&o.align.join("place_mentions.parquet"), keys(1, &[a]));
+    let doc = super::org::pack_org(&o, &log).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(doc[2]["rows"], 3);
+    assert!(doc[1]["notes"]["dropped_columns"]["text_id"].is_string());
+    let reports = super::org::verify_org(&o, &log).unwrap_or_else(|e| panic!("{e}"));
+    for r in &reports {
+        assert_eq!(r.failures(), 0, "{}", r.line());
+    }
+    let packed = load_all(
+        &[file_path(&o.out, "org_candidates")],
+        &["matcher_chooser", "matcher_student"],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(packed.column(0).null_count(), 1);
+    assert_eq!(packed.column(1).null_count(), 1);
+    let mentions = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        File::open(file_path(&o.out, "org_mentions")).unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(mentions.schema().field_with_name("text_id").is_err());
+    assert!(mentions.schema().field_with_name("has_place").is_ok());
+}

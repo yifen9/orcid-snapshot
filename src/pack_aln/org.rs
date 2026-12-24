@@ -1,7 +1,6 @@
 use super::*;
 use crate::evidence::decode;
 use crate::mention::{SECTIONS, TABLES};
-use crate::ror::KINDS;
 use arrow_array::types::{UInt8Type, UInt16Type, UInt64Type};
 use arrow_array::{ListArray, builder::ListBuilder, builder::UInt32Builder};
 use std::collections::{BTreeSet, HashMap};
@@ -23,7 +22,7 @@ pub const OTHER_COLS: [&str; 4] = [
 ];
 const KEY_COLS: [&str; 4] = ["orcid", "table", "put_code", "host_index"];
 
-pub const ORG_M: [&str; 38] = [
+pub const ORG_M: [&str; 34] = [
     "orcid",
     "put_code",
     "host_index",
@@ -33,7 +32,6 @@ pub const ORG_M: [&str; 38] = [
     "country",
     "city_norm",
     "region_norm",
-    "text_org_id",
     "disambiguated_id",
     "disambiguation_source",
     "own_status",
@@ -59,11 +57,12 @@ pub const ORG_M: [&str; 38] = [
     "p_other_masked",
     "p_none_masked_internal",
     "p_other_masked_internal",
-    "form_labelled",
-    "oa_active_years",
-    "evidence",
 ];
-const ORG_C: [&str; 15] = [
+const ORG_DROPPED: [(&str, &str); 1] = [(
+    "text_id",
+    "row index into the organisation matcher's texts table, which is not part of the release; the text is built from the organisation name, city, region and country of the mention's extraction row by the rule in org_model.json scheme.text",
+)];
+const ORG_C: [&str; 9] = [
     "rank",
     "ror",
     "p",
@@ -71,14 +70,8 @@ const ORG_C: [&str; 15] = [
     "p_masked",
     "p_masked_internal",
     "own",
-    "name_kind",
-    "form_share",
-    "form_city_share",
-    "oa_share",
-    "oa_related",
-    "text_cosine",
-    "city_match",
-    "country_match",
+    "matcher_chooser",
+    "matcher_student",
 ];
 const PLACE_M: [&str; 29] = [
     "orcid",
@@ -640,6 +633,43 @@ fn cand_p_arrays(d: &mut Dist) -> Vec<ArrayRef> {
     vec![f32a(c0), f32a(c1), m2, m3]
 }
 
+const INTERNAL: &str = "equal to the column without _internal: the organisation step reads no OpenAlex data about persons, so every *_internal column equals its full column (org_model.json scheme.internal)";
+const OTHER: &str = "0 in the source wherever it is not null, since every option record is listed (org_model.json scheme.other), so the stored remainder is the mass of the dropped candidate rows plus the rounding of the stored members";
+const ORG_NOTES: [(&str, &str); 6] = [
+    (
+        "own_reliability",
+        "rho_k, the reliability of the mention's own identifier k fitted with the trust (org_model.json scheme.trust); null when the mention has no own id that maps to ROR",
+    ),
+    (
+        "own_trust",
+        "w, the trust of the mention's own identifier in p = w onehot(T) + (1 - w) p_text (org_model.json scheme.trust and scheme.posterior); null when the mention has no own id that maps to ROR, whose w is 0",
+    ),
+    ("p_other", OTHER),
+    ("p_other_masked", OTHER),
+    (
+        "matcher_chooser",
+        "O_r / (1 + O_r), O_r the summed chooser odds of the matcher institutions resolving to this record (org_model.json scheme.p_text and scheme.candidates); null for a record of the own id outside the text's pool",
+    ),
+    (
+        "matcher_student",
+        "the largest student probability among the matcher institutions resolving to this record, for a record of the own id outside the text's pool its pair score (org_model.json scheme.pair_scores and scheme.candidates); null when the matcher has no institution for the record",
+    ),
+];
+
+fn described(mut cols: Vec<Col>) -> Vec<Col> {
+    for c in &mut cols {
+        let note = if c.name.ends_with("_internal") {
+            Some(INTERNAL)
+        } else {
+            ORG_NOTES.iter().find(|x| x.0 == c.name).map(|x| x.1)
+        };
+        if let Some(n) = note {
+            c.rule = format!("{}; {n}", c.rule);
+        }
+    }
+    cols
+}
+
 fn org_m_cols() -> Vec<Col> {
     let s = DataType::Utf8;
     let mut v = vec![
@@ -670,7 +700,6 @@ fn org_m_cols() -> Vec<Col> {
         col("country", s.clone(), Enc::Dict, 19, SAME),
         col("city_norm", s.clone(), Enc::Dict, 19, SAME),
         col("region_norm", s.clone(), Enc::Dict, 19, SAME),
-        col("text_org_id", DataType::UInt32, Enc::Plain, 22, SAME),
         col("disambiguated_id", s.clone(), Enc::Dict, 19, SAME),
         col("disambiguation_source", s.clone(), Enc::Dict, 19, SAME),
         col("own_status", s, Enc::Dict, 19, SAME),
@@ -721,19 +750,14 @@ fn org_m_cols() -> Vec<Col> {
         col("p_top", DataType::Float32, Enc::Plain, 19, R),
     ];
     v.extend(dist_cols(19));
-    v.extend([
-        col("form_labelled", DataType::Float32, Enc::Dict, 19, R),
-        col("oa_active_years", DataType::UInt8, Enc::Dict, 22, SAME),
-        col("evidence", DataType::UInt16, Enc::Dict, 19, SAME),
-        col(
-            "has_place",
-            DataType::Boolean,
-            Enc::Dict,
-            22,
-            "new: the mention has a row in place_mentions",
-        ),
-    ]);
-    v
+    v.push(col(
+        "has_place",
+        DataType::Boolean,
+        Enc::Dict,
+        22,
+        "new: the mention has a row in place_mentions",
+    ));
+    described(v)
 }
 
 fn org_c_cols() -> Vec<Col> {
@@ -757,22 +781,10 @@ fn org_c_cols() -> Vec<Col> {
     v.extend(cand_p_cols());
     v.extend([
         col("own", DataType::Boolean, Enc::Dict, 22, SAME),
-        col(
-            "name_kind",
-            DataType::UInt8,
-            Enc::Dict,
-            22,
-            "index into conventions.name_kinds",
-        ),
-        col("form_share", f.clone(), Enc::Plain, 22, R),
-        col("form_city_share", f.clone(), Enc::Plain, 22, R),
-        col("oa_share", f.clone(), Enc::Plain, 22, R),
-        col("oa_related", f.clone(), Enc::Plain, 22, R),
-        col("text_cosine", f, Enc::Plain, 22, R),
-        col("city_match", DataType::Boolean, Enc::Dict, 22, SAME),
-        col("country_match", DataType::Boolean, Enc::Dict, 22, SAME),
+        col("matcher_chooser", f.clone(), Enc::Bss, 22, R),
+        col("matcher_student", f, Enc::Dict, 22, R),
     ]);
-    v
+    described(v)
 }
 
 fn place_keys(o: &Options, s: usize) -> Result<Vec<Key>> {
@@ -866,7 +878,6 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
                 "country",
                 "city_norm",
                 "region_norm",
-                "text_org_id",
                 "disambiguated_id",
                 "disambiguation_source",
                 "own_status",
@@ -903,9 +914,6 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
             a.push(ror_codes(str_col(&m, "top_ror")?, &ids)?);
             a.push(rounded(&m, "p_top")?);
             a.extend(dist_arrays(&d));
-            a.push(rounded(&m, "form_labelled")?);
-            a.push(any_col(&m, "oa_active_years")?.clone());
-            a.push(any_col(&m, "evidence")?.clone());
             a.push(boola(has.into_iter().map(Some).collect()));
             let mut ms = mt.sink(o, s)?;
             ms.push(a)?;
@@ -918,18 +926,8 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
             ];
             b.extend(cand_p_arrays(&mut d));
             b.push(any_col(r, "own")?.clone());
-            b.push(codes_of(str_col(r, "name_kind")?, &KINDS)?);
-            for n in [
-                "form_share",
-                "form_city_share",
-                "oa_share",
-                "oa_related",
-                "text_cosine",
-            ] {
-                b.push(rounded(r, n)?);
-            }
-            b.push(any_col(r, "city_match")?.clone());
-            b.push(any_col(r, "country_match")?.clone());
+            b.push(rounded(r, "matcher_chooser")?);
+            b.push(rounded(r, "matcher_student")?);
             let mut cs = ct.sink(o, s)?;
             cs.push(b)?;
             let cw = cs.finish()?;
@@ -962,16 +960,16 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
         ),
         doc(
             "org_mentions",
-            "align/org_mentions.parquet",
+            &aligned(o, "org_mentions.parquet"),
             &mw,
             &mt.cols,
             BIG,
             "orcid, table, put_code, host_index stored",
-            json!({"clamped_remainders": clamps, "clamped": CLAMPED})
+            json!({"clamped_remainders": clamps, "clamped": CLAMPED, "dropped_columns": ORG_DROPPED.iter().map(|x| (x.0.to_string(), json!(x.1))).collect::<serde_json::Map<String, Value>>()})
         ),
         doc(
             "org_candidates",
-            "align/org_candidates.parquet",
+            &aligned(o, "org_candidates.parquet"),
             &cw,
             &ct.cols,
             BIG,
@@ -1182,7 +1180,7 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
     Ok(json!([
         doc(
             "place_mentions",
-            "align/place_mentions.parquet",
+            &aligned(o, "place_mentions.parquet"),
             &mw,
             &mt.cols,
             BIG,
@@ -1191,7 +1189,7 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
         ),
         doc(
             "place_candidates",
-            "align/place_candidates.parquet",
+            &aligned(o, "place_candidates.parquet"),
             &cw,
             &ct.cols,
             BIG,
@@ -1462,10 +1460,15 @@ pub fn verify_org(o: &Options, log: &Log) -> Result<Vec<Report>> {
             &names(&org_c_cols()),
         )?,
     };
-    covered(&mut mr, &[src(o, "org_mentions")], &ORG_M)?;
+    covered(
+        &mut mr,
+        &[src(o, "org_mentions")],
+        &ORG_M,
+        &ORG_DROPPED.map(|x| x.0),
+    )?;
     let mut cand_cols = KEY_COLS.to_vec();
     cand_cols.extend(ORG_C);
-    covered(&mut cr, &[src(o, "org_candidates")], &cand_cols)?;
+    covered(&mut cr, &[src(o, "org_candidates")], &cand_cols, &[])?;
     for s in 0..SHARDS {
         let mut msrc = Rows::shard(&[src(o, "org_mentions")], &ORG_M, s)?;
         let mut cands = CandRuns::new(&src(o, "org_candidates"), &ORG_C, s)?;
@@ -1559,7 +1562,6 @@ fn verify_org_rows(
         "country",
         "city_norm",
         "region_norm",
-        "text_org_id",
         "disambiguated_id",
         "disambiguation_source",
         "own_status",
@@ -1570,8 +1572,6 @@ fn verify_org_rows(
         "holdout",
         "calibration",
         "n_candidates",
-        "oa_active_years",
-        "evidence",
     ] {
         same(mr, n, &pm, m)?;
     }
@@ -1591,7 +1591,6 @@ fn verify_org_rows(
         "own_trust",
         "own_trust_internal",
         "p_top",
-        "form_labelled",
     ] {
         approx(mr, n, &pm, m)?;
     }
@@ -1605,21 +1604,8 @@ fn verify_org_rows(
         ror_text(any_col(&pc, "ror")?, ror)?,
         texts_of(any_col(r, "ror")?)?,
     );
-    cr.exact(
-        "name_kind",
-        coded(any_col(&pc, "name_kind")?, &KINDS)?,
-        texts_of(any_col(r, "name_kind")?)?,
-    );
-    for n in ["own", "city_match", "country_match"] {
-        same(cr, n, &pc, r)?;
-    }
-    for n in [
-        "form_share",
-        "form_city_share",
-        "oa_share",
-        "oa_related",
-        "text_cosine",
-    ] {
+    same(cr, "own", &pc, r)?;
+    for n in ["matcher_chooser", "matcher_student"] {
         approx(cr, n, &pc, r)?;
     }
     Ok(aligned)
@@ -1654,10 +1640,10 @@ pub fn verify_place(o: &Options, log: &Log) -> Result<Vec<Report>> {
             &names(&place_c_cols()),
         )?,
     };
-    covered(&mut mr, &[src(o, "place_mentions")], &PLACE_M)?;
+    covered(&mut mr, &[src(o, "place_mentions")], &PLACE_M, &[])?;
     let mut cand_cols = KEY_COLS.to_vec();
     cand_cols.extend(PLACE_C);
-    covered(&mut cr, &[src(o, "place_candidates")], &cand_cols)?;
+    covered(&mut cr, &[src(o, "place_candidates")], &cand_cols, &[])?;
     let org_counts = super::topic::package_counts(&file_path(&o.out, "org_mentions"))?;
     for (s, &org_n) in org_counts.iter().enumerate() {
         let mut msrc = Rows::shard(&[src(o, "place_mentions")], &PLACE_M, s)?;

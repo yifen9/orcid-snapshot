@@ -16,7 +16,6 @@ pub const TYPES: [&str; 9] = [
     "facility",
     "other",
 ];
-pub const KINDS: [&str; 4] = ["ror_display", "label", "alias", "acronym"];
 pub const SOURCES: [&str; 5] = ["ROR", "RINGGOLD", "GRID", "FUNDREF", "LEI"];
 const SCHEMES: [&str; 5] = ["ror", "ringgold", "grid", "fundref", "lei"];
 const PREFIX: &str = "https://ror.org/";

@@ -169,7 +169,7 @@ pub fn fragment(o: &Options, tables: &[Table], files: &[Value]) -> Result<Value>
         let names: Vec<String> = (0..o.shards(t.name)).map(|s| o.file(t.name, s)).collect();
         let (_, derived) = columns_of(t);
         let mut v = json!({
-            "source": format!("2026-10/{}/*.parquet", t.name),
+            "source": format!("{}/{}/*.parquet", o.source.file_name().unwrap_or_default().to_string_lossy(), t.name),
             "files": names.iter().map(|n| size(n)).collect::<Vec<_>>(),
             "columns": arrow_columns(&o.out.join(&names[0]), Some(t))?,
             "derived": derived,

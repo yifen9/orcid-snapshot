@@ -67,6 +67,7 @@ fn package_run(args: PackageArgs) -> Result<pack::Run> {
     };
     Ok(pack::Run {
         release: config.release.clone(),
+        version: config.version()?,
         source: config.out_dir(),
         align: config.align_dir()?,
         union: config.evidence_dir().join("union"),

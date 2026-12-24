@@ -140,7 +140,7 @@ pub fn source(o: &Options, log: &Log) -> Result<Options> {
         return Ok(o.clone());
     }
     let root = side(&o.out).join("source");
-    let (align, union) = (root.join("align"), root.join("union"));
+    let (align, union) = (root.join(align_name(o)), root.join("union"));
     for t in ALIGN_PERSON {
         let name = format!("{t}.parquet");
         sample_file(&[o.align.join(&name)], &align.join(&name), log)?;
@@ -281,7 +281,12 @@ fn privacy(o: &Options) -> Result<Report> {
     Ok(r)
 }
 
-pub fn covered(rep: &mut Report, files: &[PathBuf], handled: &[&str]) -> Result<()> {
+pub fn covered(
+    rep: &mut Report,
+    files: &[PathBuf],
+    handled: &[&str],
+    dropped: &[&str],
+) -> Result<()> {
     let first = files.first().context("no source files")?;
     let meta = ParquetMetaDataReader::new().parse_and_finish(&File::open(first)?)?;
     let mut names: Vec<String> = meta
@@ -293,9 +298,13 @@ pub fn covered(rep: &mut Report, files: &[PathBuf], handled: &[&str]) -> Result<
         .map(|f| f.name().to_string())
         .collect();
     names.sort();
-    let mut want: Vec<String> = handled.iter().map(|x| x.to_string()).collect();
+    let mut want: Vec<String> = handled
+        .iter()
+        .chain(dropped)
+        .map(|x| x.to_string())
+        .collect();
     want.sort();
-    rep.fact("every_source_column_decoded", names == want);
+    rep.fact("every_source_column_decoded_or_dropped", names == want);
     Ok(())
 }
 
@@ -342,12 +351,24 @@ pub fn fragment(o: &Options) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(json!({
-        "conventions": conventions(),
+        "conventions": conventions(o),
         "tables": tables,
     }))
 }
 
-fn conventions() -> Value {
+fn align_name(o: &Options) -> String {
+    o.align
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn aligned(o: &Options, file: &str) -> String {
+    format!("{}/{file}", align_name(o))
+}
+
+fn conventions(o: &Options) -> Value {
     json!({
         "orcid_code": "ORCID iDs are stored as codes, decoded with decode_orcid",
         "order": "every person-keyed table is ordered by shard 0..7 and, within a shard, by the row order of its source (a source of several files read in file-name order, then row order) unless the table's notes.order says otherwise; a table split into files name-<shard>.parquet holds one shard per file, a single-file table holds the shards one after another, each shard starting a new row group and continuing in further row groups when it has more rows than the row-group limit (rows_per_shard gives the counts, so a shard is the run of row groups that adds up to its count); tables that share an alignment are aligned row by row and therefore shard by shard",
@@ -355,10 +376,9 @@ fn conventions() -> Value {
         "remainder": "the other mass of a distribution (p_other columns, the topic_id null row of topic_candidates) is recomputed after rounding as max(1 - sum of the other rounded members of that distribution in float64, 0), stored as float32 without further rounding; for org and place the sum takes the mention's stored candidate values in row order and then the none value, for topic_candidates the segment's other rows in row order; the distribution then sums to 1 within float32 precision, except where the rounded members alone already exceed 1 (a member within 2^-16 of 1 rounds to 1), where the remainder is 0 and the sum is at most 1 + 2^-15; distributions without an other member (topic fields, role vectors, role_forms and role_membership p, weights) are the rounded members alone; a recomputed remainder is not the rounded source remainder: it differs from the source's by the rounding of the members (at most 2^-15 times their sum), by the mass of the dropped candidate rows where rows are dropped, and by the source's own float32 closure error",
         "candidate_drop": "org and place candidate rows whose p, p_internal, p_masked and p_masked_internal are all below 2^-16 (null counts as below) are dropped; the test uses the source values before rounding, so a value just below 2^-16 that would round to 2^-16 is still below; their mass enters the mention's p_other, p_other_internal, p_other_masked and p_other_masked_internal through the remainder rule; n_candidates keeps the source count and n_kept counts the stored rows",
         "labelled": "a mention is labelled when the own_trust of its own table is not null: org_mentions.own_trust decides for org_mentions rows and their org_candidates rows, place_mentions.own_trust for place_mentions rows and their place_candidates rows, and the two can differ; masked columns are null in the source exactly for unlabelled mentions, and for labelled mentions a stored null means equal to the named reference column",
-        "sources": "a table's source names the pipeline output it was packed from: paths starting with align/ lie in the ORCID release directory, paths starting with union/ in its OpenAlex evidence directory; these outputs are not part of the release, and a decoded table is defined by its column names and values, not by the source's column order, float width or nullability flags",
+        "sources": format!("a table's source names the pipeline output it was packed from: paths starting with {}/ lie in the ORCID release directory, paths starting with union/ in its OpenAlex evidence directory; these outputs are not part of the release, and a decoded table is defined by its column names and values, not by the source's column order, float width or nullability flags", align_name(o)),
         "tables": crate::mention::TABLES,
         "sections": crate::mention::SECTIONS,
-        "name_kinds": crate::ror::KINDS,
         "measures": crate::role::MEASURES,
         "measures_by_section": crate::mention::SECTIONS.iter().enumerate().map(|(s, name)| {
             (name.to_string(), json!(measures(s as u8).iter().map(|&m| crate::role::MEASURES[m]).collect::<Vec<_>>()))

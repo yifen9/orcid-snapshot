@@ -822,19 +822,21 @@ pub fn verify(o: &Options, log: &Log) -> Result<Vec<Report>> {
             "orcid_doi",
         ],
     )?;
-    covered(&mut pr, &files(o, "person_works_union")?, &PWU)?;
+    covered(&mut pr, &files(o, "person_works_union")?, &PWU, &[])?;
     let mut ycols = vec!["orcid", "year", "topic_share_sum"];
     ycols.extend(COUNTS);
-    covered(&mut yr, &files(o, "person_years")?, &ycols)?;
+    covered(&mut yr, &files(o, "person_years")?, &ycols, &[])?;
     covered(
         &mut tr,
         &files(o, "person_year_topics")?,
         &["orcid", "year", "topic_id", "weight"],
+        &[],
     )?;
     covered(
         &mut fr,
         &files(o, "person_first_year")?,
         &["orcid", "first_year", "censored"],
+        &[],
     )?;
     let yn: Vec<String> = years_cols().iter().map(|c| c.name.clone()).collect();
     let mut years = Reader::new(
