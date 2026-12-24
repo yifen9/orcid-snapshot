@@ -829,11 +829,11 @@ fn release_two_organisation_files_pack_and_verify_with_the_matcher_scores_and_wi
         ("p_top", both(0.75, 0.5)),
         ("p_none", both(0.125 - tiny, 0.5)),
         ("p_other", both(0.0, 0.0)),
-        ("p_none_internal", both(0.125 - tiny, 0.5)),
+        ("p_none_internal", both(0.125 - tiny, 0.75)),
         ("p_other_internal", both(0.0, 0.0)),
         ("p_none_masked", labelled(0.25 - 2.0 * tiny)),
         ("p_other_masked", labelled(0.0)),
-        ("p_none_masked_internal", labelled(0.25 - 2.0 * tiny)),
+        ("p_none_masked_internal", labelled(0.125 - 2.0 * tiny)),
         ("p_other_masked_internal", labelled(0.0)),
     ]);
     write_parquet(&o.align.join("org_mentions.parquet"), m);
@@ -844,10 +844,16 @@ fn release_two_organisation_files_pack_and_verify_with_the_matcher_scores_and_wi
     c.extend([
         ("rank", u8a(vec![Some(1), Some(2), Some(3), Some(1)])),
         ("ror", texts(vec![Some(r1), Some(r2), Some(r3), Some(r2)])),
-        ("p", p.clone()),
-        ("p_internal", p),
-        ("p_masked", masked.clone()),
-        ("p_masked_internal", masked),
+        ("p", p),
+        (
+            "p_internal",
+            f32a(vec![Some(0.75), Some(0.125), Some(tiny), Some(0.25)]),
+        ),
+        ("p_masked", masked),
+        (
+            "p_masked_internal",
+            f32a(vec![Some(0.625), Some(0.25), Some(2.0 * tiny), None]),
+        ),
         (
             "own",
             boola(vec![Some(true), Some(false), Some(false), Some(false)]),

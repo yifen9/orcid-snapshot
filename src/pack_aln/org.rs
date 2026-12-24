@@ -535,12 +535,76 @@ fn rounded(b: &RecordBatch, name: &str) -> Result<ArrayRef> {
     round_col(any_col(b, name)?)
 }
 
+fn rounded_values(b: &RecordBatch, name: &str) -> Result<Vec<Option<f32>>> {
+    Ok(f32s_of(any_col(b, name)?)?
+        .into_iter()
+        .map(|v| v.map(r14))
+        .collect())
+}
+
 const R: &str = "rounded, see conventions.rounding";
-const CLAMPED: &str = "clamped_remainders counts, over the four remainder columns of all mentions (the masked ones only for labelled mentions), the cases where the float64 sum of the stored candidate values in row order plus the none value exceeds 1; there the remainder is 0 and the distribution sums to at most 1 + 2^-15";
+const CLAMPED: &str = "clamped_remainders counts, over the four remainder columns of all mentions (the masked ones only for labelled mentions), the cases where the float64 sum of the decoded candidate values in row order plus the none value exceeds 1; there the remainder is 0 and the distribution sums to at most 1 + 2^-15";
 const SAME: &str = "as in the source";
 
-fn dist_cols(level_masked: i32) -> Vec<Col> {
+#[derive(Clone, Copy)]
+pub enum Internal {
+    Stored,
+    Equal,
+}
+
+type F32s = Vec<Option<f32>>;
+
+fn stored4(v: [F32s; 4], labelled: &[bool], i: Internal) -> [F32s; 4] {
+    let [v0, v1, v2, v3] = v;
+    let s3 = match i {
+        Internal::Stored => null_equal(&v3, &v1, labelled),
+        Internal::Equal => null_equal(&v3, &v2, labelled),
+    };
+    drop(v3);
+    let s2 = null_equal(&v2, &v0, labelled);
+    drop(v2);
+    let s1 = match i {
+        Internal::Stored => v1,
+        Internal::Equal => null_equal(&v1, &v0, &vec![true; v0.len()]),
+    };
+    [v0, s1, s2, s3]
+}
+
+fn decoded4(raw: [F32s; 4], labelled: &[bool], i: Internal) -> [F32s; 4] {
+    let [r0, r1, r2, r3] = raw;
+    let d1 = match i {
+        Internal::Stored => r1,
+        Internal::Equal => coalesce(&r1, &r0, &vec![true; r0.len()]),
+    };
+    let d2 = coalesce(&r2, &r0, labelled);
+    let d3 = match i {
+        Internal::Stored => coalesce(&r3, &d1, labelled),
+        Internal::Equal => coalesce(&r3, &d2, labelled),
+    };
+    [r0, d1, d2, d3]
+}
+
+fn dist_cols(level_masked: i32, i: Internal) -> Vec<Col> {
     let f = DataType::Float32;
+    let [
+        none_internal,
+        other_internal,
+        none_masked_internal,
+        other_masked_internal,
+    ] = match i {
+        Internal::Stored => [
+            R,
+            "remainder: max(1 - p_none_internal - sum of stored candidate p_internal, 0)",
+            "rounded; null in the source when unlabelled; for labelled mentions a null means equal to p_none_internal",
+            "remainder max(1 - p_none_masked_internal - sum of decoded candidate p_masked_internal, 0); null when unlabelled; for labelled mentions a null means equal to p_other_internal",
+        ],
+        Internal::Equal => [
+            "rounded; null means equal to p_none",
+            "remainder max(1 - p_none_internal - sum of decoded candidate p_internal, 0); null means equal to p_other",
+            "rounded; null in the source when unlabelled; for labelled mentions a null means equal to the decoded p_none_masked",
+            "remainder max(1 - p_none_masked_internal - sum of decoded candidate p_masked_internal, 0); null when unlabelled; for labelled mentions a null means equal to the decoded p_other_masked",
+        ],
+    };
     vec![
         col("p_none", f.clone(), Enc::Plain, 19, R),
         col(
@@ -550,13 +614,13 @@ fn dist_cols(level_masked: i32) -> Vec<Col> {
             22,
             "remainder: max(1 - p_none - sum of the mention's stored candidate p, 0), see conventions.remainder",
         ),
-        col("p_none_internal", f.clone(), Enc::Plain, 22, R),
+        col("p_none_internal", f.clone(), Enc::Plain, 22, none_internal),
         col(
             "p_other_internal",
             f.clone(),
             Enc::Plain,
             22,
-            "remainder: max(1 - p_none_internal - sum of stored candidate p_internal, 0)",
+            other_internal,
         ),
         col(
             "p_none_masked",
@@ -577,36 +641,42 @@ fn dist_cols(level_masked: i32) -> Vec<Col> {
             f.clone(),
             Enc::Plain,
             22,
-            "rounded; null in the source when unlabelled; for labelled mentions a null means equal to p_none_internal",
+            none_masked_internal,
         ),
         col(
             "p_other_masked_internal",
             f,
             Enc::Plain,
             22,
-            "remainder max(1 - p_none_masked_internal - sum of decoded candidate p_masked_internal, 0); null when unlabelled; for labelled mentions a null means equal to p_other_internal",
+            other_masked_internal,
         ),
     ]
 }
 
-fn dist_arrays(d: &Dist) -> Vec<ArrayRef> {
-    vec![
-        f32a(d.none[0].clone()),
-        f32a(d.other[0].clone()),
-        f32a(d.none[1].clone()),
-        f32a(d.other[1].clone()),
-        f32a(null_equal(&d.none[2], &d.none[0], &d.labelled)),
-        f32a(null_equal(&d.other[2], &d.other[0], &d.labelled)),
-        f32a(null_equal(&d.none[3], &d.none[1], &d.labelled)),
-        f32a(null_equal(&d.other[3], &d.other[1], &d.labelled)),
-    ]
+fn dist_arrays(d: &Dist, i: Internal) -> Vec<ArrayRef> {
+    let [n0, n1, n2, n3] = stored4(d.none.clone(), &d.labelled, i);
+    let [o0, o1, o2, o3] = stored4(d.other.clone(), &d.labelled, i);
+    [n0, o0, n1, o1, n2, o2, n3, o3]
+        .into_iter()
+        .map(f32a)
+        .collect()
 }
 
-fn cand_p_cols() -> Vec<Col> {
+fn cand_p_cols(i: Internal) -> Vec<Col> {
     let f = DataType::Float32;
+    let [p_internal, masked_internal] = match i {
+        Internal::Stored => [
+            R,
+            "rounded; null for unlabelled mentions; for labelled mentions a null means equal to p_internal",
+        ],
+        Internal::Equal => [
+            "rounded; null means equal to p",
+            "rounded; null for unlabelled mentions; for labelled mentions a null means equal to the decoded p_masked",
+        ],
+    };
     vec![
         col("p", f.clone(), Enc::Bss, 22, R),
-        col("p_internal", f.clone(), Enc::Bss, 22, R),
+        col("p_internal", f.clone(), Enc::Bss, 22, p_internal),
         col(
             "p_masked",
             f.clone(),
@@ -614,23 +684,15 @@ fn cand_p_cols() -> Vec<Col> {
             22,
             "rounded; null for unlabelled mentions; for labelled mentions a null means equal to p",
         ),
-        col(
-            "p_masked_internal",
-            f,
-            Enc::Bss,
-            22,
-            "rounded; null for unlabelled mentions; for labelled mentions a null means equal to p_internal",
-        ),
+        col("p_masked_internal", f, Enc::Bss, 22, masked_internal),
     ]
 }
 
-fn cand_p_arrays(d: &mut Dist) -> Vec<ArrayRef> {
-    let [c0, c1, c2, c3] = std::mem::take(&mut d.cand);
-    let m2 = f32a(null_equal(&c2, &c0, &d.row_labelled));
-    drop(c2);
-    let m3 = f32a(null_equal(&c3, &c1, &d.row_labelled));
-    drop(c3);
-    vec![f32a(c0), f32a(c1), m2, m3]
+fn cand_p_arrays(d: &mut Dist, i: Internal) -> Vec<ArrayRef> {
+    stored4(std::mem::take(&mut d.cand), &d.row_labelled, i)
+        .into_iter()
+        .map(f32a)
+        .collect()
 }
 
 const INTERNAL: &str = "equal to the column without _internal: the organisation step reads no OpenAlex data about persons, so every *_internal column equals its full column (org_model.json scheme.internal)";
@@ -716,10 +778,16 @@ fn org_m_cols() -> Vec<Col> {
             DataType::Float32,
             Enc::Plain,
             22,
-            R,
+            "rounded; null means equal to own_reliability",
         ),
         col("own_trust", DataType::Float32, Enc::Plain, 22, R),
-        col("own_trust_internal", DataType::Float32, Enc::Plain, 22, R),
+        col(
+            "own_trust_internal",
+            DataType::Float32,
+            Enc::Plain,
+            22,
+            "rounded; null means equal to own_trust",
+        ),
         col("window_start", DataType::UInt16, Enc::Plain, 22, SAME),
         col("window_end", DataType::UInt16, Enc::Plain, 22, SAME),
         col("undated", DataType::Boolean, Enc::Dict, 19, SAME),
@@ -749,7 +817,7 @@ fn org_m_cols() -> Vec<Col> {
         ),
         col("p_top", DataType::Float32, Enc::Plain, 19, R),
     ];
-    v.extend(dist_cols(19));
+    v.extend(dist_cols(19, Internal::Equal));
     v.push(col(
         "has_place",
         DataType::Boolean,
@@ -778,7 +846,7 @@ fn org_c_cols() -> Vec<Col> {
             "row index into ror.parquet",
         ),
     ];
-    v.extend(cand_p_cols());
+    v.extend(cand_p_cols(Internal::Equal));
     v.extend([
         col("own", DataType::Boolean, Enc::Dict, 22, SAME),
         col("matcher_chooser", f.clone(), Enc::Bss, 22, R),
@@ -891,13 +959,13 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
                     .context("own_rors is not a list")?,
                 &ids,
             )?);
-            for n in [
-                "own_reliability",
-                "own_reliability_internal",
-                "own_trust",
-                "own_trust_internal",
-            ] {
-                a.push(rounded(&m, n)?);
+            let all = vec![true; k.len()];
+            for n in ["own_reliability", "own_trust"] {
+                let full = rounded_values(&m, n)?;
+                let internal = rounded_values(&m, &format!("{n}_internal"))?;
+                let stored = null_equal(&internal, &full, &all);
+                a.push(f32a(full));
+                a.push(f32a(stored));
             }
             for n in [
                 "window_start",
@@ -913,7 +981,7 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
             a.push(u8a(d.n_kept.iter().map(|&x| Some(x)).collect()));
             a.push(ror_codes(str_col(&m, "top_ror")?, &ids)?);
             a.push(rounded(&m, "p_top")?);
-            a.extend(dist_arrays(&d));
+            a.extend(dist_arrays(&d, Internal::Equal));
             a.push(boola(has.into_iter().map(Some).collect()));
             let mut ms = mt.sink(o, s)?;
             ms.push(a)?;
@@ -924,7 +992,7 @@ pub fn pack_org(o: &Options, log: &Log) -> Result<Value> {
                 any_col(r, "rank")?.clone(),
                 ror_codes(str_col(r, "ror")?, &ids)?,
             ];
-            b.extend(cand_p_arrays(&mut d));
+            b.extend(cand_p_arrays(&mut d, Internal::Equal));
             b.push(any_col(r, "own")?.clone());
             b.push(rounded(r, "matcher_chooser")?);
             b.push(rounded(r, "matcher_student")?);
@@ -1008,7 +1076,7 @@ fn place_m_cols() -> Vec<Col> {
         col("top_geonameid", DataType::UInt32, Enc::Dict, 19, SAME),
         col("p_top", f, Enc::Plain, 22, R),
     ];
-    v.extend(dist_cols(22));
+    v.extend(dist_cols(22, Internal::Stored));
     v.push(col("evidence", DataType::UInt16, Enc::Plain, 22, SAME));
     v
 }
@@ -1025,7 +1093,7 @@ fn place_c_cols() -> Vec<Col> {
         ),
         col("geonameid", DataType::UInt32, Enc::Dict, 22, SAME),
     ];
-    v.extend(cand_p_cols());
+    v.extend(cand_p_cols(Internal::Stored));
     v.extend([
         col("own", DataType::Boolean, Enc::Dict, 22, SAME),
         col("name_flags", DataType::UInt8, Enc::Dict, 22, SAME),
@@ -1127,7 +1195,7 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
             a.push(u8a(d.n_kept.iter().map(|&x| Some(x)).collect()));
             a.push(any_col(&m, "top_geonameid")?.clone());
             a.push(rounded(&m, "p_top")?);
-            a.extend(dist_arrays(&d));
+            a.extend(dist_arrays(&d, Internal::Stored));
             a.push(any_col(&m, "evidence")?.clone());
             let mut ms = mt.sink(o, s)?;
             ms.push(a)?;
@@ -1138,18 +1206,13 @@ pub fn pack_place(o: &Options, log: &Log) -> Result<Value> {
                 any_col(r, "rank")?.clone(),
                 any_col(r, "geonameid")?.clone(),
             ];
-            b.extend(cand_p_arrays(&mut d));
+            b.extend(cand_p_arrays(&mut d, Internal::Stored));
             for n in ["own", "name_flags", "named"] {
                 b.push(any_col(r, n)?.clone());
             }
             let ag: Vec<Vec<Option<f32>>> = AGREEMENT
                 .iter()
-                .map(|n| {
-                    Ok(f32s_of(any_col(r, n)?)?
-                        .into_iter()
-                        .map(|v| v.map(r14))
-                        .collect())
-                })
+                .map(|n| rounded_values(r, n))
                 .collect::<Result<_>>()?;
             let all = vec![true; r.num_rows()];
             b.push(f32a(ag[0].clone()));
@@ -1316,43 +1379,25 @@ fn opt32(a: &ArrayRef) -> Result<Vec<Option<f32>>> {
         .collect())
 }
 
+fn read4(b: &RecordBatch, names: &[&str; 4]) -> Result<[F32s; 4]> {
+    let mut out: [F32s; 4] = Default::default();
+    for (o, n) in out.iter_mut().zip(names) {
+        *o = opt32(any_col(b, n)?)?;
+    }
+    Ok(out)
+}
+
 pub fn decode_dist(
     pm: &RecordBatch,
     pc: &RecordBatch,
     labelled: &[bool],
     row_labelled: &[bool],
+    i: Internal,
 ) -> Result<Decoded> {
-    let none_raw: Vec<Vec<Option<f32>>> = NONE_COLS
-        .iter()
-        .map(|n| opt32(any_col(pm, n)?))
-        .collect::<Result<_>>()?;
-    let other_raw: Vec<Vec<Option<f32>>> = OTHER_COLS
-        .iter()
-        .map(|n| opt32(any_col(pm, n)?))
-        .collect::<Result<_>>()?;
-    let cand_raw: Vec<Vec<Option<f32>>> = P
-        .iter()
-        .map(|n| opt32(any_col(pc, n)?))
-        .collect::<Result<_>>()?;
     Ok(Decoded {
-        none: [
-            none_raw[0].clone(),
-            none_raw[1].clone(),
-            coalesce(&none_raw[2], &none_raw[0], labelled),
-            coalesce(&none_raw[3], &none_raw[1], labelled),
-        ],
-        other: [
-            other_raw[0].clone(),
-            other_raw[1].clone(),
-            coalesce(&other_raw[2], &other_raw[0], labelled),
-            coalesce(&other_raw[3], &other_raw[1], labelled),
-        ],
-        cand: [
-            cand_raw[0].clone(),
-            cand_raw[1].clone(),
-            coalesce(&cand_raw[2], &cand_raw[0], row_labelled),
-            coalesce(&cand_raw[3], &cand_raw[1], row_labelled),
-        ],
+        none: decoded4(read4(pm, &NONE_COLS)?, labelled, i),
+        other: decoded4(read4(pm, &OTHER_COLS)?, labelled, i),
+        cand: decoded4(read4(pc, &P)?, row_labelled, i),
     })
 }
 
@@ -1585,17 +1630,25 @@ fn verify_org_rows(
         ror_text(any_col(&pm, "top_ror")?, ror)?,
         texts_of(any_col(m, "top_ror")?)?,
     );
-    for n in [
-        "own_reliability",
-        "own_reliability_internal",
-        "own_trust",
-        "own_trust_internal",
-        "p_top",
-    ] {
+    for n in ["own_reliability", "own_trust", "p_top"] {
         approx(mr, n, &pm, m)?;
     }
+    let all = vec![true; pm.num_rows()];
+    for n in ["own_reliability", "own_trust"] {
+        let internal = format!("{n}_internal");
+        let dec = coalesce(
+            &opt32(any_col(&pm, &internal)?)?,
+            &opt32(any_col(&pm, n)?)?,
+            &all,
+        );
+        mr.rounded(
+            &internal,
+            dec.into_iter().map(|x| x.map(f64::from)),
+            f64s(any_col(m, &internal)?)?,
+        );
+    }
     let (l, rl) = labels(&pm, &nk)?;
-    let dec = decode_dist(&pm, &pc, &l, &rl)?;
+    let dec = decode_dist(&pm, &pc, &l, &rl, Internal::Equal)?;
     let aligned = check_dist(cr, mr, &dec, &nk, m, &c, &k)?;
     let r = &c.rows;
     same(cr, "rank", &pc, r)?;
@@ -1762,7 +1815,7 @@ fn verify_place_rows(
         approx(mr, n, &pm, &m)?;
     }
     let (l, rl) = labels(&pm, &nk)?;
-    let dec = decode_dist(&pm, &pc, &l, &rl)?;
+    let dec = decode_dist(&pm, &pc, &l, &rl, Internal::Stored)?;
     let aligned = check_dist(cr, mr, &dec, &nk, &m, &c, &k)?;
     let r = &c.rows;
     for n in ["rank", "geonameid", "own", "name_flags", "named"] {
